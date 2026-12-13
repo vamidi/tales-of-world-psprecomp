@@ -617,10 +617,18 @@ out\framework\psp_recomp.exe profiles\tow-1\game\eboot.dec ^
   --auto profiles\tow-1\generated 0x08804000 0x2000
 ```
 
-Current corpus after adding the Town task seed: 48,180 function seeds, 654
-units, 879,040 emitted code PCs. The runtime still rejects a direct `ctx.pc`
-redirect to `0x08828570`; the seed is present, but the unit entry id is not
-being selected by the host redirect.
+Current corpus after adding the Town task seed: 48,181 function seeds, 654
+units, 879,042 emitted code PCs, 280,866 registered entries.  `0x08828570` is
+emitted as `L_08828570` in `generated_unit_0018.cpp`, registered, and its entry
+table slot (delta `0x570` -> index 348) resolves to case 98, so the forced Town
+task redirect no longer fails with "invalid internal function entry".  The two
+`force_town*.log` failures (2026-11-20) predate this table.
+
+Corpus gaps to watch: function starts that have no static pointer anywhere in
+the eboot, so the analyzer cannot seed them and no captured run reaches them:
+`0x08A6704C`, `0x08A6771C`, `0x08A68260` (Ghidra's town-menu page
+constructors).  Add them to `PSPRECOMP_EXTRA_FUNCTIONS` only if a run stops
+there.
 
 `analyze_program` accepts extra seeds, and `madd`/`maddu`/`msub`/`msubu` are now
 lowered.
