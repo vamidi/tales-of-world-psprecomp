@@ -70,6 +70,36 @@ Last verified result:
 - The run then continues to the dispatch limit at `0x08A5F69C` without a
   guest fault when the mount/find probes are disabled.
 
+## AOT coverage audit — nothing left to recompile (2026-12-13)
+
+Checked whether any guest function is still missing from the corpus before
+calling the port "playable".
+
+- Seeds: `generated/auto_codegen_report.json` reports
+  `discovered_function_seeds: 38215` (38,213 analyzer seeds + the two
+  `PSPRECOMP_EXTRA_FUNCTIONS` prologues `0x0896FEC4`, `0x08A0DF14`), and every
+  one is present in a `register_function(...)` in `generated_unit_*.cpp`.
+  Registered block entries: 222,462 across 567 units.
+- The 90 `truncated_functions` are **not real code**: all sit at
+  `0x08B3D008`–`0x08C366A4`, i.e. above the module `stub_end` (`0x08AEF540`),
+  with the 131,072-instruction walk cap and ~45k "unsupported" words each —
+  data walked as code. Nothing executable is truncated.
+- Unsupported instructions inside real code are negligible: 256 functions
+  below `0x08AF0000` contain any, the maximum is 35 words (import-stub and
+  inline-data tails).
+- `0x08970A00` is the only known unseeded block; it has no caller and is a
+  mid-function entry, not a function.
+- No run log (`tow2.err.log`, the root `*.log` captures) contains a
+  `Missing AOT`, `Missing HLE`, or `unsupported instruction` stop.
+
+Conclusion: recompilation is complete for tow-2; the remaining gap to full
+playability is guest behaviour, not codegen — the field scenario/quest
+`qdata` path in §29, plus real save/load and `sceNet*`.
+
+**Decision (2026-12-13):** the native Switch port is superseded by streaming
+the Windows host to the console. Keep the NX host build for reference, but
+verify future work on `Tow2Native.exe`.
+
 ## Nintendo Switch port — Tow2NX (2026-11-26)
 
 The tow-1 Switch layer was generalised and reused. Host layout:
