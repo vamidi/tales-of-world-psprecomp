@@ -23,8 +23,10 @@ endif()
 set(TOW2_HOST_SOURCES
     host/tow2_bootstrap.cpp
     host/tow2_hle.cpp
+    host/tow2_audio_mix.cpp
     host/tow2_mpeg.cpp
     host/tow2_atrac.cpp
+    host/tow2_atrac_stream.cpp
     host/tow2_ezbind.cpp
     host/tow2_ge.cpp
     host/tow2_window.cpp
@@ -115,6 +117,7 @@ if(NINTENDO_SWITCH)
         host/nx/nx_platform.cpp
         host/nx/tow2_window_nx.cpp
         host/nx/tow2_hostfont_nx.cpp
+        host/nx/tow2_audio_nx.cpp
         ${TOW2_HOST_SOURCES}
         $<TARGET_OBJECTS:Tow2Corpus>
         ${TOW2_MODULE_OBJECTS})
@@ -166,6 +169,7 @@ if(TOW2_GENERATED)
         host/main.cpp
         host/tow2_window_win32.cpp
         host/tow2_hostfont_win32.cpp
+        host/tow2_audio_win32.cpp
         ${TOW2_HOST_SOURCES}
         $<TARGET_OBJECTS:Tow2Corpus>
         ${TOW2_MODULE_OBJECTS})
@@ -213,6 +217,7 @@ if(TOW2_GENERATED)
         psprecomp_core
         $<$<PLATFORM_ID:Windows>:gdi32>
         $<$<PLATFORM_ID:Windows>:user32>
+        $<$<PLATFORM_ID:Windows>:winmm>
         "${FFMPEG_AVFORMAT_LIBRARY}"
         "${FFMPEG_AVCODEC_LIBRARY}"
         "${FFMPEG_AVUTIL_LIBRARY}"

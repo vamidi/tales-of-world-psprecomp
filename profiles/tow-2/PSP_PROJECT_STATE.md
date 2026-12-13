@@ -100,6 +100,58 @@ playability is guest behaviour, not codegen — the field scenario/quest
 the Windows host to the console. Keep the NX host build for reference, but
 verify future work on `Tow2Native.exe`.
 
+## Audio: tow-1 stack ported to tow-2 (2026-12-14)
+
+The tow-1 host audio stack now backs tow-2's `sceAudio` / `sceSasCore` /
+`sceAtrac3plus` HLE.
+
+New files (copied from tow-1 and renamed to the `tow2` namespace):
+
+- `host/tow2_audio.hpp`, `host/tow2_audio_mix.cpp` — 32-port ring mixer,
+  queue-aware pacing, WAV dump, diagnostics.
+- `host/tow2_audio_win32.cpp` — waveOut backend; `host/nx/tow2_audio_nx.cpp`
+  — libnx audout with 44.1→48 kHz resampling.
+- `host/tow2_atrac_stream.{hpp,cpp}` — in-memory RIFF/AT3+ decode via FFmpeg
+  `AVIOContext`; adds `position_samples()` for the HLE position queries.
+
+`tow2_hle.cpp` changes:
+
+- Full `SasVoice`/`SasState` (32 voices, VAG PS-ADPCM decode, pitch, volume,
+  ADSR types/rates, noise, pause) and the `sas_render` mixer with loop
+  handling; `__sceSasCore`/`WithMix` write real PCM into the guest buffer.
+- Real `sceAudio` channels: format/volume bookkeeping, per-channel mixer ports,
+  blocking and non-blocking outputs, frequency get/set.
+- Real `sceAtrac3plus`: all 11 imported NIDs are handled; `SetDataAndGetID`,
+  `SetData`, `SetHalfwayBuffer*`, `DecodeData`, `GetSoundSample`, `SetLoopNum`,
+  `ReleaseAtracID`, remain-frame/position queries, and the
+  `GetBufferInfoForResetting` alias `0x2DD3E298`.
+- Added the missing `__sceSasGetAllEnvelopeHeights` (`0x07F58C24`) that the
+  old stub set covered.
+
+Verification:
+
+- `Tow2Native` builds (`BUILD OK`).
+- `PSPRECOMP_TOW2_AUDIO_DIAG=1` run: mixer 44100, waveOut opened with four
+  1024-frame buffers, ~1,500 submit calls and a 45 s WAV dump; no ring
+  overflow, no missing-HLE stop, title reached (`0x08A780F0`).
+- Standalone decoder test on the game's own `credit/credit.at3`:
+  44100 Hz stereo, 7,907,328 samples, RMS 4,257 — real audio, not silence.
+- The opening movie/effect channel now reaches the device (guest submits
+  2048-frame buffers on channel 3).
+
+Remaining gap: no BGM yet. `cSoundManager::playBgm` **is** called after the
+movie (`0x08A4ACC0(id=0x36)` from `0x0881C61C`, t≈12.36 s) but the
+`cSoundMusic` thread (uid 5) never dispatches again and no
+`sceAtrac3plus` call occurs, so nothing is streamed. Its wait is
+`sceKernelWaitEventFlag(cSoundMusic, bits=0x7, mode=0x21)`.
+`playBgm`'s wake call `FUN_0026b348` tail-jumps to `0x08AE9C38`, which is
+`jr ra; nop` in the image (a stub table outside the module import list, so it
+is never patched). Next: resolve that stub/patch table in the loader, or find
+the object that should signal `cSoundMusic` bits 7.
+
+Diagnostics: `PSPRECOMP_TOW2_AUDIO_DIAG`, `_AUDIO_DUMP=<wav>`,
+`_AUDIO_DISABLE`, `_SAS_DIAG`, `_SAS_DUMP`, `_ATRAC_DIAG`.
+
 ## Nintendo Switch port — Tow2NX (2026-11-26)
 
 The tow-1 Switch layer was generalised and reused. Host layout:

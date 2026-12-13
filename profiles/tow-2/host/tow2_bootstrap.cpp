@@ -3,6 +3,7 @@
 #include "psprecomp/common.hpp"
 #include "psprecomp/elf32.hpp"
 #include "psprecomp/runtime.hpp"
+#include "tow2_audio.hpp"
 #include "tow2_hle.h"
 #include "tow2_window.hpp"
 
@@ -162,12 +163,14 @@ int run(const std::filesystem::path &executable,
         window_start();
         runtime.run(elf.runtime_entry(), max_dispatches);
         window_shutdown();
+        tow2::audio::stop();
         report_threads();
         psprecomp::report_counted_pcs();
         std::cout << "Runtime stopped: " << runtime.stop_reason() << "\n";
         runtime.report_hle_histogram();
         return runtime.stop_reason().empty() ? 0 : 4;
     } catch (const std::exception &e) {
+        tow2::audio::stop();
         std::cerr << "Tow2Native error: " << e.what() << "\n";
         report_threads();
         return 1;
