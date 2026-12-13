@@ -9,12 +9,6 @@
 set(TOW2_PROFILE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
 
 file(GLOB TOW2_GENERATED CONFIGURE_DEPENDS "${TOW2_PROFILE_DIR}/generated/*.cpp")
-file(GLOB TOW2_HOST_SOURCES CONFIGURE_DEPENDS
-    "${TOW2_PROFILE_DIR}/host/*.cpp"
-    "${TOW2_PROFILE_DIR}/host/ge/*.cpp")
-file(GLOB TOW2_MODULE_GENERATED CONFIGURE_DEPENDS
-    "${TOW2_PROFILE_DIR}/generated_libfile/*.cpp")
-
 if(NOT TOW2_GENERATED)
     message(STATUS
         "tow-2: generated/ is empty; Tow2Native is not part of this build.\n"
@@ -22,15 +16,37 @@ if(NOT TOW2_GENERATED)
         "         psp_recomp profiles/tow-2/game/eboot.dec --auto profiles/tow-2/generated 0x08804000 0x2000\n"
         "       (or: cmake --build <build-dir> --target tow2_generate)")
 endif()
-if(NOT TOW2_HOST_SOURCES)
-    message(STATUS "tow-2: host/ has no translation units yet; Tow2Native is not part of this build.")
-endif()
+
+# Host code shared by the Windows and Switch executables.  Explicit rather than
+# a glob: the Windows-only entry point, presenter and font rasterizer must not
+# leak into the devkitA64 link.
+set(TOW2_HOST_SOURCES
+    host/tow2_bootstrap.cpp
+    host/tow2_hle.cpp
+    host/tow2_mpeg.cpp
+    host/tow2_atrac.cpp
+    host/tow2_ezbind.cpp
+    host/tow2_ge.cpp
+    host/tow2_window.cpp
+    host/ge/ge_renderer.cpp
+    host/ge/vcs_stubs.cpp)
+
+set(TOW2_HOST_SOURCES_ABSOLUTE "")
+foreach(_tow2_host_source IN LISTS TOW2_HOST_SOURCES)
+    list(APPEND TOW2_HOST_SOURCES_ABSOLUTE
+        "${TOW2_PROFILE_DIR}/${_tow2_host_source}")
+endforeach()
+set(TOW2_HOST_SOURCES "${TOW2_HOST_SOURCES_ABSOLUTE}")
+
+file(GLOB TOW2_MODULE_GENERATED CONFIGURE_DEPENDS
+    "${TOW2_PROFILE_DIR}/generated_libfile/*.cpp")
 
 # ---------------------------------------------------------------------------
-# Corpus compile target
+# Corpus compile targets
 #
-# Compiles every generated unit once and feeds those objects to Tow2Native.
-# It also works without host/ exists, which makes it the Phase A CI gate.
+# Compiles every generated unit once and feeds those objects to the host
+# executable.  The generated units are large, so the default level is kept low
+# on Switch for bring-up.
 # ---------------------------------------------------------------------------
 if(TOW2_GENERATED)
     add_library(Tow2Corpus OBJECT ${TOW2_GENERATED})
@@ -51,6 +67,13 @@ if(TOW2_GENERATED)
         # units reach gigabytes of peak compiler memory once inlining is raised.
         set_source_files_properties(${TOW2_GENERATED} PROPERTIES COMPILE_OPTIONS
             "${TOW2_CORPUS_OPT};/Ob0;/bigobj;/EHsc;/W0;${PSPRECOMP_MSVC_MP_FLAG}")
+    elseif(NINTENDO_SWITCH)
+        # 568 units; -O2 multiplies both compile time and compiler RAM.  Measure
+        # before raising the level.
+        set(TOW2_NX_GENERATED_OPT "-O1" CACHE STRING
+            "Optimization flags for the Switch generated AOT units")
+        set_source_files_properties(${TOW2_GENERATED} PROPERTIES COMPILE_OPTIONS
+            "${TOW2_NX_GENERATED_OPT};-g0;-Wno-everything")
     else()
         set_source_files_properties(${TOW2_GENERATED} PROPERTIES COMPILE_OPTIONS
             "-O2;-g0")
@@ -69,6 +92,9 @@ if(TOW2_MODULE_GENERATED)
         target_compile_definitions(Tow2ModuleCorpus PRIVATE _CRT_SECURE_NO_WARNINGS)
         set_source_files_properties(${TOW2_MODULE_GENERATED} PROPERTIES COMPILE_OPTIONS
             "${TOW2_CORPUS_OPT};/Ob0;/bigobj;/EHsc;/W0;${PSPRECOMP_MSVC_MP_FLAG}")
+    elseif(NINTENDO_SWITCH)
+        set_source_files_properties(${TOW2_MODULE_GENERATED} PROPERTIES COMPILE_OPTIONS
+            "${TOW2_NX_GENERATED_OPT};-g0;-Wno-everything")
     else()
         set_source_files_properties(${TOW2_MODULE_GENERATED} PROPERTIES COMPILE_OPTIONS
             "-O2;-g0")
@@ -80,8 +106,66 @@ if(TARGET Tow2ModuleCorpus)
     set(TOW2_MODULE_OBJECTS $<TARGET_OBJECTS:Tow2ModuleCorpus>)
 endif()
 
-if(TOW2_GENERATED AND TOW2_HOST_SOURCES)
+# ---------------------------------------------------------------------------
+# Nintendo Switch (devkitA64 / libnx)
+# ---------------------------------------------------------------------------
+if(NINTENDO_SWITCH)
+    add_executable(Tow2NX
+        host/nx/nx_main.cpp
+        host/nx/nx_platform.cpp
+        host/nx/tow2_window_nx.cpp
+        host/nx/tow2_hostfont_nx.cpp
+        ${TOW2_HOST_SOURCES}
+        $<TARGET_OBJECTS:Tow2Corpus>
+        ${TOW2_MODULE_OBJECTS})
+
+    target_include_directories(Tow2NX PRIVATE
+        "${TOW2_PROFILE_DIR}/host"
+        "${TOW2_PROFILE_DIR}/host/ge"
+        "${TOW2_PROFILE_DIR}/host/nx"
+        "${TOW2_PROFILE_DIR}/generated"
+        "${DEVKITPRO}/portlibs/switch/include/freetype2")
+
+    # FFmpeg and FreeType come from devkitPro portlibs; the platform module
+    # already adds -L${DEVKITPRO}/portlibs/switch/lib.  A link group resolves
+    # the static archives' circular dependencies (FreeType -> libpng -> z).
+    target_link_libraries(Tow2NX PRIVATE
+        psprecomp_core
+        -Wl,--start-group
+        avformat avcodec avutil swscale swresample
+        freetype png16 z bz2
+        -Wl,--end-group)
+
+    target_compile_options(Tow2NX PRIVATE -Wall -Wextra -Wno-unused-parameter)
+
+    # devkitPro's CMake helpers are not usable from this custom toolchain, so
+    # the NACP + NRO are produced directly with the switch-tools binaries.
+    find_program(NX_NACPTOOL nacptool HINTS "${DEVKITPRO}/tools/bin" REQUIRED)
+    find_program(NX_ELF2NRO elf2nro HINTS "${DEVKITPRO}/tools/bin" REQUIRED)
+    set(NX_NACP "${CMAKE_BINARY_DIR}/Tow2NX.nacp")
+    set(NX_NRO "${CMAKE_BINARY_DIR}/Tow2NX.nro")
+    add_custom_command(TARGET Tow2NX POST_BUILD
+        COMMAND "${NX_NACPTOOL}" --create
+                "Tales of the World: Radiant Mythology 2"
+                "PSPRecomp" "0.1.0" "${NX_NACP}"
+                "--titleid=0100A2B0C0FF2002"
+        COMMAND "${NX_ELF2NRO}" "$<TARGET_FILE:Tow2NX>" "${NX_NRO}"
+                "--nacp=${NX_NACP}"
+        COMMENT "Creating Tow2NX.nro"
+        VERBATIM)
+    set_target_properties(Tow2NX PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+    return()
+endif()
+
+# ---------------------------------------------------------------------------
+# Windows desktop build
+# ---------------------------------------------------------------------------
+if(TOW2_GENERATED)
     add_executable(Tow2Native
+        host/main.cpp
+        host/tow2_window_win32.cpp
+        host/tow2_hostfont_win32.cpp
         ${TOW2_HOST_SOURCES}
         $<TARGET_OBJECTS:Tow2Corpus>
         ${TOW2_MODULE_OBJECTS})
@@ -127,6 +211,8 @@ if(TOW2_GENERATED AND TOW2_HOST_SOURCES)
     target_include_directories(Tow2Native PRIVATE "${FFMPEG_INCLUDE_DIR}")
     target_link_libraries(Tow2Native PRIVATE
         psprecomp_core
+        $<$<PLATFORM_ID:Windows>:gdi32>
+        $<$<PLATFORM_ID:Windows>:user32>
         "${FFMPEG_AVFORMAT_LIBRARY}"
         "${FFMPEG_AVCODEC_LIBRARY}"
         "${FFMPEG_AVUTIL_LIBRARY}"

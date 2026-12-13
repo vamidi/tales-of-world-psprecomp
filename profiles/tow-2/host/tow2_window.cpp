@@ -1,48 +1,30 @@
 #include "tow2_window.hpp"
+#include "tow2_presenter.hpp"
+
 #include "psprecomp/common.hpp"
 
-#include <algorithm>
 #include <atomic>
-#include <condition_variable>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iostream>
-#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
-
-#if defined(_WIN32)
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#endif
 
 namespace tow2 {
 namespace {
 
 constexpr std::uint32_t kWidth = 480u;
 constexpr std::uint32_t kHeight = 272u;
-constexpr std::uint32_t kPresentMessage = WM_APP + 1u;
 
 std::atomic<bool> g_enabled{true};
-std::atomic<bool> g_close_requested{false};
-std::atomic<std::uint32_t> g_buttons{0u};
-std::mutex g_mutex;
-std::condition_variable g_ready;
-std::vector<std::uint32_t> g_frame;
-bool g_have_frame = false;
+std::atomic<std::uint32_t> g_override_buttons{0u};
+std::uint32_t g_present_count = 0u;
 
-#if defined(_WIN32)
-HWND g_hwnd = nullptr;
-std::thread g_thread;
-unsigned g_scale = 2u;
-
+// Converts one guest pixel to host RGBA words (0xAARRGGBB).  This is used by
+// every platform, so it stays outside the presenter backends.
 std::uint32_t load_pixel(const psprecomp::GuestMemory &memory, std::uint32_t address,
                          std::uint32_t format) {
     switch (format) {
@@ -77,134 +59,18 @@ std::uint32_t load_pixel(const psprecomp::GuestMemory &memory, std::uint32_t add
     }
 }
 
-void paint(HWND hwnd) {
-    PAINTSTRUCT paint_struct{};
-    HDC dc = BeginPaint(hwnd, &paint_struct);
-    RECT client{};
-    GetClientRect(hwnd, &client);
-    const int width = client.right - client.left;
-    const int height = client.bottom - client.top;
-    std::vector<std::uint32_t> pixels;
-    {
-        std::lock_guard lock(g_mutex);
-        if (g_have_frame) pixels = g_frame;
-    }
-    BITMAPINFO info{};
-    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    info.bmiHeader.biWidth = static_cast<LONG>(kWidth);
-    info.bmiHeader.biHeight = -static_cast<LONG>(kHeight);
-    info.bmiHeader.biPlanes = 1;
-    info.bmiHeader.biBitCount = 32;
-    info.bmiHeader.biCompression = BI_RGB;
-    if (pixels.empty()) {
-        HBRUSH brush = CreateSolidBrush(RGB(0, 0, 0));
-        FillRect(dc, &client, brush);
-        DeleteObject(brush);
-    } else {
-        SetStretchBltMode(dc, COLORONCOLOR);
-        StretchDIBits(dc, 0, 0, width, height, 0, 0,
-                      static_cast<int>(kWidth), static_cast<int>(kHeight),
-                      pixels.data(), &info, DIB_RGB_COLORS, SRCCOPY);
-    }
-    EndPaint(hwnd, &paint_struct);
-}
-
-std::uint32_t key_to_button(WPARAM key) {
-    switch (key) {
-    case VK_UP: return 0x0010u;
-    case VK_RIGHT: return 0x0020u;
-    case VK_DOWN: return 0x0040u;
-    case VK_LEFT: return 0x0080u;
-    case VK_RETURN: return 0x0008u; // Start
-    case VK_BACK: return 0x0001u;   // Select
-    case 'Z': return 0x4000u;       // Cross
-    case 'X': return 0x2000u;       // Circle
-    case 'A': return 0x1000u;       // Triangle
-    case 'S': return 0x8000u;       // Square
-    case 'Q': return 0x0100u;       // L trigger
-    case 'W': return 0x0200u;       // R trigger
-    default: return 0u;
+void write_ppm(const std::string &path, const std::vector<std::uint32_t> &frame) {
+    std::ofstream out(path, std::ios::binary);
+    if (!out) return;
+    out << "P6\n" << kWidth << ' ' << kHeight << "\n255\n";
+    for (const std::uint32_t pixel : frame) {
+        const char rgb[3] = {
+            static_cast<char>((pixel >> 16u) & 0xFFu),
+            static_cast<char>((pixel >> 8u) & 0xFFu),
+            static_cast<char>(pixel & 0xFFu)};
+        out.write(rgb, 3);
     }
 }
-
-LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
-    switch (message) {
-    case WM_PAINT:
-        paint(hwnd);
-        return 0;
-    case WM_ERASEBKGND:
-        return 1;
-    case WM_KEYDOWN:
-        g_buttons.fetch_or(key_to_button(wparam));
-        return 0;
-    case WM_KEYUP:
-        g_buttons.fetch_and(~key_to_button(wparam));
-        return 0;
-    case WM_SETFOCUS:
-        g_buttons.store(0u);
-        return 0;
-    case WM_KILLFOCUS:
-        g_buttons.store(0u);
-        return 0;
-    case kPresentMessage:
-        InvalidateRect(hwnd, nullptr, FALSE);
-        return 0;
-    case WM_CLOSE:
-        g_close_requested.store(true);
-        DestroyWindow(hwnd);
-        return 0;
-    case WM_DESTROY:
-        PostQuitMessage(0);
-        return 0;
-    default:
-        return DefWindowProc(hwnd, message, wparam, lparam);
-    }
-}
-
-void window_thread() {
-    const HINSTANCE instance = GetModuleHandle(nullptr);
-    const wchar_t *class_name = L"Tow2NativeDisplay";
-    WNDCLASSEXW window_class{};
-    window_class.cbSize = sizeof(window_class);
-    window_class.style = CS_HREDRAW | CS_VREDRAW;
-    window_class.lpfnWndProc = window_proc;
-    window_class.hInstance = instance;
-    window_class.hCursor = LoadCursor(nullptr, IDC_ARROW);
-    window_class.hbrBackground = reinterpret_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));
-    window_class.lpszClassName = class_name;
-    RegisterClassExW(&window_class);
-
-    RECT rect{0, 0, static_cast<LONG>(kWidth * g_scale),
-              static_cast<LONG>(kHeight * g_scale)};
-    AdjustWindowRect(&rect, WS_OVERLAPPEDWINDOW & ~WS_THICKFRAME & ~WS_MAXIMIZEBOX, FALSE);
-    g_hwnd = CreateWindowExW(0, class_name, L"Tales of the World: Radiant Mythology 2",
-                             WS_OVERLAPPEDWINDOW & ~WS_THICKFRAME & ~WS_MAXIMIZEBOX,
-                             CW_USEDEFAULT, CW_USEDEFAULT,
-                             rect.right - rect.left, rect.bottom - rect.top,
-                             nullptr, nullptr, instance, nullptr);
-    {
-        std::lock_guard lock(g_mutex);
-        g_ready.notify_all();
-    }
-    if (g_hwnd == nullptr) return;
-    ShowWindow(g_hwnd, SW_SHOW);
-    UpdateWindow(g_hwnd);
-
-    MSG message{};
-    while (!g_close_requested.load() && GetMessageW(&message, nullptr, 0, 0) > 0) {
-        TranslateMessage(&message);
-        DispatchMessageW(&message);
-    }
-}
-
-#else
-
-void window_thread() {}
-std::uint32_t load_pixel(const psprecomp::GuestMemory &, std::uint32_t, std::uint32_t) {
-    return 0u;
-}
-
-#endif
 
 } // namespace
 
@@ -214,19 +80,7 @@ void window_start() {
         g_enabled.store(false);
         return;
     }
-    if (const char *scale = std::getenv("PSPRECOMP_TOW2_SCALE"); scale != nullptr) {
-        const int value = std::atoi(scale);
-        if (value >= 1 && value <= 8) {
-#if defined(_WIN32)
-            g_scale = static_cast<unsigned>(value);
-#endif
-        }
-    }
-#if defined(_WIN32)
-    g_thread = std::thread(window_thread);
-    std::unique_lock lock(g_mutex);
-    g_ready.wait_for(lock, std::chrono::seconds(3), [] { return g_hwnd != nullptr || g_close_requested.load(); });
-#endif
+    if (!presenter::start()) g_enabled.store(false);
 }
 
 void window_present(const psprecomp::GuestMemory &memory, std::uint32_t address,
@@ -235,6 +89,7 @@ void window_present(const psprecomp::GuestMemory &memory, std::uint32_t address,
     const std::uint32_t bytes_per_pixel = format == 3u ? 4u : 2u;
     if (!memory.contains(address, static_cast<std::size_t>(stride) * kHeight * bytes_per_pixel))
         return;
+    ++g_present_count;
     std::vector<std::uint32_t> frame(kWidth * kHeight, 0xFF000000u);
     for (std::uint32_t y = 0u; y < kHeight; ++y) {
         const std::uint32_t row = address + y * stride * bytes_per_pixel;
@@ -278,42 +133,40 @@ void window_present(const psprecomp::GuestMemory &memory, std::uint32_t address,
                 if (dot == std::string::npos) target += index;
                 else target.insert(dot, index);
             }
-            std::ofstream out(target, std::ios::binary);
-            if (out) {
-                out << "P6\n" << kWidth << ' ' << kHeight << "\n255\n";
-                for (const std::uint32_t pixel : frame) {
-                    const char rgb[3] = {
-                        static_cast<char>((pixel >> 16u) & 0xFFu),
-                        static_cast<char>((pixel >> 8u) & 0xFFu),
-                        static_cast<char>(pixel & 0xFFu)};
-                    out.write(rgb, 3);
-                }
-            }
+            write_ppm(target, frame);
         }
         ++dump_count;
     }
 
     if (!g_enabled.load()) return;
-    {
-        std::lock_guard lock(g_mutex);
-        g_frame = std::move(frame);
-        g_have_frame = true;
+    presenter::pump();
+    if (std::getenv("PSPRECOMP_TOW2_VSYNC") == nullptr ||
+        std::strcmp(std::getenv("PSPRECOMP_TOW2_VSYNC"), "0") != 0) {
+        using clock = std::chrono::steady_clock;
+        static clock::time_point next_present = clock::now();
+        constexpr auto frame_time = std::chrono::microseconds(16683);
+        const clock::time_point now = clock::now();
+        if (now < next_present) std::this_thread::sleep_until(next_present);
+        next_present += frame_time;
+        if (next_present < now) next_present = now + frame_time;
     }
-#if defined(_WIN32)
-    if (g_hwnd != nullptr) PostMessageW(g_hwnd, kPresentMessage, 0, 0);
-#endif
+    presenter::submit(frame.data(), kWidth, kHeight);
 }
 
 void window_shutdown() {
-    g_close_requested.store(true);
-#if defined(_WIN32)
-    if (g_hwnd != nullptr) PostMessageW(g_hwnd, WM_CLOSE, 0, 0);
-    if (g_thread.joinable()) g_thread.join();
-#endif
+    presenter::shutdown();
+}
+
+std::uint32_t window_set_override_buttons(std::uint32_t mask) {
+    return g_override_buttons.exchange(mask);
+}
+
+std::uint32_t window_present_count() {
+    return g_present_count;
 }
 
 std::uint32_t window_buttons() {
-    return g_buttons.load();
+    return presenter::buttons() | g_override_buttons.load();
 }
 
 } // namespace tow2

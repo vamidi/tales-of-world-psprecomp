@@ -87,7 +87,14 @@ MpegPlayer::~MpegPlayer() {
 
 bool MpegPlayer::open(const std::string &path, std::string &error) {
     close();
-    int result = avformat_open_input(&impl_->format, path.c_str(), nullptr, nullptr);
+    // FFmpeg parses "sdmc:/..." as protocol "sdmc", so a non-Windows path must
+    // go through the file protocol explicitly.  Windows paths (C:\...) are
+    // detected natively by FFmpeg and stay untouched.
+    std::string url = path;
+#if !defined(_WIN32)
+    if (url.rfind("file:", 0u) != 0u) url = "file:" + url;
+#endif
+    int result = avformat_open_input(&impl_->format, url.c_str(), nullptr, nullptr);
     if (result < 0) {
         error = "avformat_open_input: " + av_error_string(result);
         impl_->release();
@@ -100,7 +107,12 @@ bool MpegPlayer::open(const std::string &path, std::string &error) {
         return false;
     }
 
+    // FFmpeg 4.x (devkitPro portlibs) still takes a non-const decoder pointer.
+#if LIBAVCODEC_VERSION_MAJOR >= 59
     const AVCodec *decoder = nullptr;
+#else
+    AVCodec *decoder = nullptr;
+#endif
     impl_->video_stream = av_find_best_stream(
         impl_->format, AVMEDIA_TYPE_VIDEO, -1, -1, &decoder, 0);
     if (impl_->video_stream < 0 || decoder == nullptr) {

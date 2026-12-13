@@ -18,6 +18,14 @@ std::uint32_t read_u32(const std::uint8_t *p) {
            (static_cast<std::uint32_t>(p[3]) << 24u);
 }
 
+// strnlen() is POSIX and is not declared by newlib's strict-ANSI headers.
+std::size_t bounded_string_length(const std::uint8_t *data, std::size_t limit) {
+    const void *terminator = std::memchr(data, 0, limit);
+    if (terminator == nullptr) return limit;
+    return static_cast<std::size_t>(
+        static_cast<const std::uint8_t *>(terminator) - data);
+}
+
 bool fail(std::string *error, std::string message) {
     if (error != nullptr) *error = std::move(message);
     return false;
@@ -76,8 +84,8 @@ bool EzbindArchive::load_from_memory(std::vector<std::uint8_t> bytes,
         if (entry.name_offset >= bytes.size())
             return fail(error, "entry " + std::to_string(i) + " name out of range");
         const std::size_t name_length =
-            strnlen(reinterpret_cast<const char *>(bytes.data() + entry.name_offset),
-                    bytes.size() - entry.name_offset);
+            bounded_string_length(bytes.data() + entry.name_offset,
+                                  bytes.size() - entry.name_offset);
         if (name_length == bytes.size() - entry.name_offset)
             return fail(error, "entry " + std::to_string(i) + " name unterminated");
         entry.name.assign(reinterpret_cast<const char *>(bytes.data() + entry.name_offset),

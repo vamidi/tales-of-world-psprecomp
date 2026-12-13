@@ -1,10 +1,10 @@
 ﻿#include "tow1_window.hpp"
+#include "tow1_presenter.hpp"
 #include "psprecomp/common.hpp"
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
-#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -14,31 +14,17 @@
 #include <thread>
 #include <vector>
 
-#if defined(_WIN32)
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#endif
-
 namespace tow1 {
 namespace {
 
 constexpr std::uint32_t kWidth = 480u;
 constexpr std::uint32_t kHeight = 272u;
-constexpr std::uint32_t kPresentMessage = WM_APP + 1u;
 
 std::atomic<bool> g_enabled{true};
-std::atomic<bool> g_close_requested{false};
-std::atomic<std::uint32_t> g_buttons{0u};
 std::atomic<std::uint32_t> g_override_buttons{0u};
 std::atomic<std::uint32_t> g_auto_cross_until{0u};
 std::atomic<std::uint32_t> g_auto_last_trigger{0u};
 std::mutex g_mutex;
-std::condition_variable g_ready;
 std::vector<std::uint32_t> g_frame;
 bool g_have_frame = false;
 std::atomic<bool> g_post_osk_capture_armed{false};
@@ -57,11 +43,8 @@ struct ScheduledInput {
 };
 std::vector<ScheduledInput> g_scheduled_inputs;
 
-#if defined(_WIN32)
-HWND g_hwnd = nullptr;
-std::thread g_thread;
-unsigned g_scale = 2u;
-
+// Converts one guest pixel to host RGBA words (0xAARRGGBB).  This is used by
+// every platform, so it stays outside the presenter backends.
 std::uint32_t load_pixel(const psprecomp::GuestMemory &memory, std::uint32_t address,
                          std::uint32_t format) {
     switch (format) {
@@ -96,135 +79,6 @@ std::uint32_t load_pixel(const psprecomp::GuestMemory &memory, std::uint32_t add
     }
 }
 
-void paint(HWND hwnd) {
-    PAINTSTRUCT paint_struct{};
-    HDC dc = BeginPaint(hwnd, &paint_struct);
-    RECT client{};
-    GetClientRect(hwnd, &client);
-    const int width = client.right - client.left;
-    const int height = client.bottom - client.top;
-    std::vector<std::uint32_t> pixels;
-    {
-        std::lock_guard lock(g_mutex);
-        if (g_have_frame) pixels = g_frame;
-    }
-    BITMAPINFO info{};
-    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    info.bmiHeader.biWidth = static_cast<LONG>(kWidth);
-    info.bmiHeader.biHeight = -static_cast<LONG>(kHeight);
-    info.bmiHeader.biPlanes = 1;
-    info.bmiHeader.biBitCount = 32;
-    info.bmiHeader.biCompression = BI_RGB;
-    if (pixels.empty()) {
-        HBRUSH brush = CreateSolidBrush(RGB(0, 0, 0));
-        FillRect(dc, &client, brush);
-        DeleteObject(brush);
-    } else {
-        SetStretchBltMode(dc, COLORONCOLOR);
-        StretchDIBits(dc, 0, 0, width, height, 0, 0,
-                      static_cast<int>(kWidth), static_cast<int>(kHeight),
-                      pixels.data(), &info, DIB_RGB_COLORS, SRCCOPY);
-    }
-    EndPaint(hwnd, &paint_struct);
-}
-
-std::uint32_t key_to_button(WPARAM key) {
-    switch (key) {
-    case VK_UP: return 0x0010u;
-    case VK_RIGHT: return 0x0020u;
-    case VK_DOWN: return 0x0040u;
-    case VK_LEFT: return 0x0080u;
-    case VK_RETURN: return 0x0008u; // Start
-    case VK_BACK: return 0x0001u;   // Select
-    case 'Z': return 0x4000u;       // Cross
-    case 'X': return 0x2000u;       // Circle
-    case 'A': return 0x1000u;       // Triangle
-    case 'S': return 0x8000u;       // Square
-    case 'Q': return 0x0100u;       // L trigger
-    case 'W': return 0x0200u;       // R trigger
-    default: return 0u;
-    }
-}
-
-LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
-    switch (message) {
-    case WM_PAINT:
-        paint(hwnd);
-        return 0;
-    case WM_ERASEBKGND:
-        return 1;
-    case WM_KEYDOWN:
-        g_buttons.fetch_or(key_to_button(wparam));
-        return 0;
-    case WM_KEYUP:
-        g_buttons.fetch_and(~key_to_button(wparam));
-        return 0;
-    case WM_SETFOCUS:
-        g_buttons.store(0u);
-        return 0;
-    case WM_KILLFOCUS:
-        g_buttons.store(0u);
-        return 0;
-    case kPresentMessage:
-        InvalidateRect(hwnd, nullptr, FALSE);
-        return 0;
-    case WM_CLOSE:
-        g_close_requested.store(true);
-        DestroyWindow(hwnd);
-        return 0;
-    case WM_DESTROY:
-        PostQuitMessage(0);
-        return 0;
-    default:
-        return DefWindowProc(hwnd, message, wparam, lparam);
-    }
-}
-
-void window_thread() {
-    const HINSTANCE instance = GetModuleHandle(nullptr);
-    const wchar_t *class_name = L"Tow1NativeDisplay";
-    WNDCLASSEXW window_class{};
-    window_class.cbSize = sizeof(window_class);
-    window_class.style = CS_HREDRAW | CS_VREDRAW;
-    window_class.lpfnWndProc = window_proc;
-    window_class.hInstance = instance;
-    window_class.hCursor = LoadCursor(nullptr, IDC_ARROW);
-    window_class.hbrBackground = reinterpret_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));
-    window_class.lpszClassName = class_name;
-    RegisterClassExW(&window_class);
-
-    RECT rect{0, 0, static_cast<LONG>(kWidth * g_scale),
-              static_cast<LONG>(kHeight * g_scale)};
-    AdjustWindowRect(&rect, WS_OVERLAPPEDWINDOW & ~WS_THICKFRAME & ~WS_MAXIMIZEBOX, FALSE);
-    g_hwnd = CreateWindowExW(0, class_name, L"Tales of the World: Radiant Mythology",
-                             WS_OVERLAPPEDWINDOW & ~WS_THICKFRAME & ~WS_MAXIMIZEBOX,
-                             CW_USEDEFAULT, CW_USEDEFAULT,
-                             rect.right - rect.left, rect.bottom - rect.top,
-                             nullptr, nullptr, instance, nullptr);
-    {
-        std::lock_guard lock(g_mutex);
-        g_ready.notify_all();
-    }
-    if (g_hwnd == nullptr) return;
-    ShowWindow(g_hwnd, SW_SHOW);
-    UpdateWindow(g_hwnd);
-
-    MSG message{};
-    while (!g_close_requested.load() && GetMessageW(&message, nullptr, 0, 0) > 0) {
-        TranslateMessage(&message);
-        DispatchMessageW(&message);
-    }
-}
-
-#else
-
-void window_thread() {}
-std::uint32_t load_pixel(const psprecomp::GuestMemory &, std::uint32_t, std::uint32_t) {
-    return 0u;
-}
-
-#endif
-
 } // namespace
 
 void window_start() {
@@ -233,19 +87,7 @@ void window_start() {
         g_enabled.store(false);
         return;
     }
-    if (const char *scale = std::getenv("PSPRECOMP_TOW1_SCALE"); scale != nullptr) {
-        const int value = std::atoi(scale);
-        if (value >= 1 && value <= 8) {
-#if defined(_WIN32)
-            g_scale = static_cast<unsigned>(value);
-#endif
-        }
-    }
-#if defined(_WIN32)
-    g_thread = std::thread(window_thread);
-    std::unique_lock lock(g_mutex);
-    g_ready.wait_for(lock, std::chrono::seconds(3), [] { return g_hwnd != nullptr || g_close_requested.load(); });
-#endif
+    if (!presenter::start()) g_enabled.store(false);
 }
 
 bool looks_like_town_menu(const std::vector<std::uint32_t> &frame) {
@@ -287,11 +129,49 @@ void window_present(const psprecomp::GuestMemory &memory, std::uint32_t address,
         return;
     ++g_present_count;
     std::vector<std::uint32_t> frame(kWidth * kHeight, 0xFF000000u);
-    for (std::uint32_t y = 0u; y < kHeight; ++y) {
-        const std::uint32_t row = address + y * stride * bytes_per_pixel;
-        for (std::uint32_t x = 0u; x < kWidth; ++x) {
-            frame[static_cast<std::size_t>(y) * kWidth + x] =
-                load_pixel(memory, row + x * bytes_per_pixel, format);
+    // 8888 is the movie/field format and the dominant case: convert a whole
+    // row from a raw guest pointer instead of one bounds-checked load per pixel.
+    const std::uint8_t *raw = format == 3u
+        ? memory.raw_pointer(address, static_cast<std::size_t>(stride) * kHeight * 4u)
+        : nullptr;
+    if (raw != nullptr) {
+        for (std::uint32_t y = 0u; y < kHeight; ++y) {
+            const std::uint8_t *source_row =
+                raw + static_cast<std::size_t>(y) * stride * 4u;
+            std::uint32_t *target_row = frame.data() + static_cast<std::size_t>(y) * kWidth;
+            for (std::uint32_t x = 0u; x < kWidth; ++x) {
+                std::uint32_t pixel = 0u;
+                std::memcpy(&pixel, source_row + static_cast<std::size_t>(x) * 4u,
+                            sizeof(pixel));
+                target_row[x] = (pixel & 0xFF00FF00u) |
+                                ((pixel & 0x00FF0000u) >> 16u) |
+                                ((pixel & 0x000000FFu) << 16u);
+            }
+        }
+    } else {
+        for (std::uint32_t y = 0u; y < kHeight; ++y) {
+            const std::uint32_t row = address + y * stride * bytes_per_pixel;
+            for (std::uint32_t x = 0u; x < kWidth; ++x) {
+                frame[static_cast<std::size_t>(y) * kWidth + x] =
+                    load_pixel(memory, row + x * bytes_per_pixel, format);
+            }
+        }
+    }
+
+    // The title/menu scenes alternate a drawn buffer with a cleared one. Hold
+    // the last visible frame so a static title does not flicker.
+    static const bool hold_last_frame =
+        std::getenv("PSPRECOMP_TOW1_NO_FRAME_HOLD") == nullptr;
+    static std::vector<std::uint32_t> last_visible_frame;
+    bool has_visible = false;
+    for (const std::uint32_t pixel : frame) {
+        if ((pixel & 0x00FFFFFFu) != 0u) { has_visible = true; break; }
+    }
+    if (hold_last_frame) {
+        if (has_visible) {
+            last_visible_frame = frame;
+        } else if (!last_visible_frame.empty()) {
+            frame = last_visible_frame;
         }
     }
 
@@ -302,6 +182,33 @@ void window_present(const psprecomp::GuestMemory &memory, std::uint32_t address,
         g_auto_cross_until.store(g_present_count + 5u);
         std::cerr << "[tow1-frame] town menu detected at present="
                   << g_present_count << "; auto-confirm Guild (Circle)\n";
+    }
+
+    if (std::getenv("PSPRECOMP_TOW1_SCENE_DIAG") != nullptr) {
+        static std::uint32_t last_second = 0xFFFFFFFFu;
+        const std::uint32_t second = g_present_count / 60u;
+        const bool title_window = g_present_count >= 3650u && g_present_count <= 3740u;
+        if (second != last_second || title_window) {
+            last_second = second;
+            const std::uint32_t obj1 = memory.load32(0x08D42228u);
+            const std::uint32_t sentinel = obj1 != 0u ? memory.load32(obj1 + 60u) : 0u;
+            const std::uint32_t first = sentinel != 0u ? memory.load32(sentinel) : 0u;
+            const std::uint32_t element = (first != 0u && first != sentinel)
+                ? memory.load32(first + 8u) : 0u;
+            const std::uint32_t vtable = element != 0u ? memory.load32(element) : 0u;
+            const std::uint32_t vis_object = element != 0u ? memory.load32(element + 48u) : 0u;
+            const std::uint32_t flag = vis_object != 0u ? memory.load32(vis_object + 4u) : 0u;
+            std::cerr << "[tow1-scene] present=" << g_present_count
+                      << " obj1=" << psprecomp::hex32(obj1)
+                      << " sentinel=" << psprecomp::hex32(sentinel)
+                      << " first=" << psprecomp::hex32(first)
+                      << " element=" << psprecomp::hex32(element)
+                      << " vtable=" << psprecomp::hex32(vtable)
+                      << " vis=" << psprecomp::hex32(vis_object)
+                      << " flag=" << psprecomp::hex32(flag)
+                      << (first != 0u && first == sentinel ? " EMPTY" : " nodes")
+                      << "\n";
+        }
     }
 
     if (std::getenv("PSPRECOMP_TOW1_FRAME_DIAG") != nullptr) {
@@ -326,8 +233,18 @@ void window_present(const psprecomp::GuestMemory &memory, std::uint32_t address,
         if (const char *at_text = std::getenv("PSPRECOMP_TOW1_FRAME_DUMP_AT"))
             dump_at = static_cast<std::uint32_t>(std::strtoul(at_text, nullptr, 0));
         const bool dump_all = std::getenv("PSPRECOMP_TOW1_FRAME_DUMP_ALL") != nullptr;
-        if (dump_all || dump_count == dump_at) {
-            std::ofstream out(dump_path, std::ios::binary);
+        std::uint32_t dump_from = 0u;
+        std::uint32_t dump_to = 0xFFFFFFFFu;
+        if (const char *from_text = std::getenv("PSPRECOMP_TOW1_FRAME_DUMP_FROM"))
+            dump_from = static_cast<std::uint32_t>(std::strtoul(from_text, nullptr, 0));
+        if (const char *to_text = std::getenv("PSPRECOMP_TOW1_FRAME_DUMP_TO"))
+            dump_to = static_cast<std::uint32_t>(std::strtoul(to_text, nullptr, 0));
+        const bool in_range = dump_count >= dump_from && dump_count <= dump_to;
+        if (dump_all || dump_count == dump_at || in_range) {
+            std::string out_path = dump_path;
+            if (std::getenv("PSPRECOMP_TOW1_FRAME_DUMP_NUMBERED") != nullptr)
+                out_path += "." + std::to_string(dump_count) + ".ppm";
+            std::ofstream out(out_path, std::ios::binary);
             if (out) {
                 out << "P6\n" << kWidth << ' ' << kHeight << "\n255\n";
                 for (const std::uint32_t pixel : frame) {
@@ -393,6 +310,7 @@ void window_present(const psprecomp::GuestMemory &memory, std::uint32_t address,
     }
 
     if (!g_enabled.load()) return;
+    presenter::pump();
     if (std::getenv("PSPRECOMP_TOW1_VSYNC") == nullptr ||
         std::strcmp(std::getenv("PSPRECOMP_TOW1_VSYNC"), "0") != 0) {
         using clock = std::chrono::steady_clock;
@@ -403,14 +321,12 @@ void window_present(const psprecomp::GuestMemory &memory, std::uint32_t address,
         next_present += frame_time;
         if (next_present < now) next_present = now + frame_time;
     }
+    presenter::submit(frame.data(), kWidth, kHeight);
     {
         std::lock_guard lock(g_mutex);
         g_frame = std::move(frame);
         g_have_frame = true;
     }
-#if defined(_WIN32)
-    if (g_hwnd != nullptr) PostMessageW(g_hwnd, kPresentMessage, 0, 0);
-#endif
 }
 
 void window_arm_post_osk_capture(const char *path) {
@@ -464,11 +380,7 @@ void window_schedule_post_osk_input(std::uint32_t mask,
 }
 
 void window_shutdown() {
-    g_close_requested.store(true);
-#if defined(_WIN32)
-    if (g_hwnd != nullptr) PostMessageW(g_hwnd, WM_CLOSE, 0, 0);
-    if (g_thread.joinable()) g_thread.join();
-#endif
+    presenter::shutdown();
 }
 
 void window_set_override_buttons(std::uint32_t mask) {
@@ -476,7 +388,8 @@ void window_set_override_buttons(std::uint32_t mask) {
 }
 
 std::uint32_t window_buttons() {
-    std::uint32_t buttons = g_buttons.load() | g_override_buttons.load();
+    std::uint32_t buttons =
+        presenter::buttons() | g_override_buttons.load();
     if (g_present_count < g_auto_cross_until.load()) buttons |= 0x2000u;
     for (const ScheduledInput &input : g_scheduled_inputs) {
         if (g_present_count >= input.start && g_present_count < input.end)

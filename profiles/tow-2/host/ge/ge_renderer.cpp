@@ -15,6 +15,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
@@ -438,12 +439,24 @@ private:
         if (!explicitly_configured) {
             // The guest Allegrex stream is intentionally serial, but host-side
             // decode/raster work is not.  Stage 39 capped this pool at eight
-            // participants, leaving a large part of 12/16/20/24-thread desktop CPUs
-            // idle exactly during texture-streaming spikes.  Use every logical
-            // CPU up to the pool's conservative hard limit; the caller is one of
-            // the participants, so this creates at most kMaxThreads-1 workers.
-            requested = std::min(requested, kMaxThreads);
+            // participants; a later change used every logical CPU and hit a
+            // cliff on SMT machines: every idle worker spins on PAUSE, so 15
+            // spinning workers starve each other and the caller.  Measured on
+            // one 16-thread desktop: 16 participants 39.5 ms/list (22 fps),
+            // 12 participants 1.9 ms (96 fps), 8 participants 2.7 ms (95 fps).
+            // Eight leaves room for the guest thread and the OS; the env
+            // override still selects any count up to kMaxThreads.
+            requested = std::min(requested, 8u);
+#if defined(__SWITCH__)
+            // Four cores on hardware.  Emulators report the host's logical core
+            // count, which oversubscribes the four cores they emulate.  Four
+            // participants -- the calling guest thread plus three workers -- is
+            // the measured optimum: 25 ms in the same window that took 47 ms
+            // with two and 167 ms single-threaded.
+            requested = 4u;
+#endif
         }
+        std::fprintf(stderr, "[tow2-ge] raster participants=%u\n", requested);
         worker_count_ = std::max(1u, std::min(requested, kMaxThreads));
         if (worker_count_ <= 1u) return;
         workers_.reserve(worker_count_ - 1u);

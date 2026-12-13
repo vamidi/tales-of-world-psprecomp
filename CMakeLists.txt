@@ -93,14 +93,18 @@ else()
     target_compile_options(psprecomp_core PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow)
 endif()
 
-add_executable(psp_analyze tools/analyzer_main.cpp)
-target_link_libraries(psp_analyze PRIVATE psprecomp_core)
+# The analyzer/recompiler are host tools.  A cross build for the Switch only
+# needs the runtime library plus the selected profile's generated corpus.
+if(NOT NINTENDO_SWITCH)
+    add_executable(psp_analyze tools/analyzer_main.cpp)
+    target_link_libraries(psp_analyze PRIVATE psprecomp_core)
 
-add_executable(psp_recomp tools/codegen_main.cpp)
-target_link_libraries(psp_recomp PRIVATE psprecomp_core)
+    add_executable(psp_recomp tools/codegen_main.cpp)
+    target_link_libraries(psp_recomp PRIVATE psprecomp_core)
 
-add_executable(dump_function tools/dump_function.cpp)
-target_link_libraries(dump_function PRIVATE psprecomp_core)
+    add_executable(dump_function tools/dump_function.cpp)
+    target_link_libraries(dump_function PRIVATE psprecomp_core)
+endif()
 
 function(psprecomp_enable_host_avx target)
     # /arch:AVX appears after the directory-wide /arch:AVX2 option in MSVC's

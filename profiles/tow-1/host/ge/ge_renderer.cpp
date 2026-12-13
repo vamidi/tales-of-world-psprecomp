@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <iostream>
 #include <bit>
 #include <array>
 #include <cmath>
@@ -17,6 +18,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
@@ -30,8 +32,18 @@
 #if defined(_M_X64) || defined(_M_IX86) || defined(__x86_64__) || defined(__i386__)
 #include <immintrin.h>
 #define PSPRECOMP_GE_X86_SIMD 1
+#define PSPRECOMP_GE_NEON 0
+#elif defined(__aarch64__)
+#include <arm_neon.h>
+#define PSPRECOMP_GE_X86_SIMD 0
+#define PSPRECOMP_GE_NEON 1
 #else
 #define PSPRECOMP_GE_X86_SIMD 0
+#define PSPRECOMP_GE_NEON 0
+#endif
+
+#if defined(__SWITCH__)
+#include <switch.h>
 #endif
 
 namespace vcs {
@@ -102,6 +114,11 @@ inline void divide2_same_denominator(float n0, float n1, float denominator,
     _mm_store_ps(values, result);
     out0 = values[0];
     out1 = values[1];
+#elif PSPRECOMP_GE_NEON
+    alignas(16) float values[4]{n0, n1, 0.0f, 0.0f};
+    vst1q_f32(values, vdivq_f32(vld1q_f32(values), vdupq_n_f32(denominator)));
+    out0 = values[0];
+    out1 = values[1];
 #else
     out0 = n0 / denominator;
     out1 = n1 / denominator;
@@ -114,6 +131,12 @@ inline void divide3_same_denominator(float n0, float n1, float n2, float denomin
     alignas(16) float values[4]{n0, n1, n2, 0.0f};
     const __m128 result = _mm_div_ps(_mm_load_ps(values), _mm_set1_ps(denominator));
     _mm_store_ps(values, result);
+    out0 = values[0];
+    out1 = values[1];
+    out2 = values[2];
+#elif PSPRECOMP_GE_NEON
+    alignas(16) float values[4]{n0, n1, n2, 0.0f};
+    vst1q_f32(values, vdivq_f32(vld1q_f32(values), vdupq_n_f32(denominator)));
     out0 = values[0];
     out1 = values[1];
     out2 = values[2];
@@ -130,6 +153,10 @@ inline void divide4_same_denominator(float n0, float n1, float n2, float n3,
     alignas(16) float values[4]{n0, n1, n2, n3};
     const __m128 result = _mm_div_ps(_mm_load_ps(values), _mm_set1_ps(denominator));
     _mm_store_ps(values, result);
+    out[0] = values[0]; out[1] = values[1]; out[2] = values[2]; out[3] = values[3];
+#elif PSPRECOMP_GE_NEON
+    alignas(16) float values[4]{n0, n1, n2, n3};
+    vst1q_f32(values, vdivq_f32(vld1q_f32(values), vdupq_n_f32(denominator)));
     out[0] = values[0]; out[1] = values[1]; out[2] = values[2]; out[3] = values[3];
 #else
     out[0] = n0 / denominator; out[1] = n1 / denominator;
@@ -333,6 +360,10 @@ unsigned parallel_vertex_decode_max_participants() noexcept {
 inline void raster_cpu_relax() noexcept {
 #if PSPRECOMP_GE_X86_SIMD
     _mm_pause();
+#elif PSPRECOMP_GE_NEON
+    // AArch64 has a yield hint; it keeps the spin loop from saturating the
+    // issue slots without handing the core to the scheduler.
+    __asm__ __volatile__("yield" ::: "memory");
 #else
     // A compiler barrier is enough for the short optimistic spin on platforms
     // without an explicit pause instruction. The loop eventually parks using
@@ -427,6 +458,26 @@ private:
 
     RowWorkerPool() {
         unsigned requested = std::thread::hardware_concurrency();
+#if defined(__SWITCH__)
+        // devkitA64's libstdc++ returns 0 for hardware_concurrency and the
+        // process CoreMask query returned garbage on hardware.  The current
+        // thread's affinity mask is the authoritative one.  If even that is
+        // unavailable, application (title-takeover) mode has three usable
+        // cores and applet mode effectively one.
+        s32 preferred = -1;
+        u64 affinity = 0;
+        if (R_SUCCEEDED(svcGetThreadCoreMask(&preferred, &affinity, threadGetCurHandle())) &&
+            affinity != 0) {
+            core_mask_ = static_cast<std::uint32_t>(affinity);
+            requested = static_cast<unsigned>(__builtin_popcountll(affinity));
+        }
+        std::fprintf(stderr,
+                     "[tow1-ge] affinity preferred=%d mask=0x%llX applet=%d\n",
+                     static_cast<int>(preferred),
+                     static_cast<unsigned long long>(affinity),
+                     static_cast<int>(appletGetAppletType()));
+#endif
+        const unsigned detected = requested;
         if (requested == 0u) requested = 1u;
         bool explicitly_configured = false;
         if (const char *text = std::getenv("PSPRECOMP_RASTER_THREADS")) {
@@ -440,17 +491,45 @@ private:
         if (!explicitly_configured) {
             // The guest Allegrex stream is intentionally serial, but host-side
             // decode/raster work is not.  Stage 39 capped this pool at eight
-            // participants, leaving a large part of 12/16/20/24-thread desktop CPUs
-            // idle exactly during texture-streaming spikes.  Use every logical
-            // CPU up to the pool's conservative hard limit; the caller is one of
-            // the participants, so this creates at most kMaxThreads-1 workers.
-            requested = std::min(requested, kMaxThreads);
+            // participants; a later change used every logical CPU and hit a
+            // cliff on SMT machines: every idle worker spins on PAUSE, so 15
+            // spinning workers starve each other and the caller.  Measured on
+            // one 16-thread desktop: 16 participants 39.5 ms/list (22 fps),
+            // 12 participants 1.9 ms (96 fps), 8 participants 2.7 ms (95 fps).
+            // Eight leaves room for the guest thread and the OS; the env
+            // override still selects any count up to kMaxThreads.
+            requested = std::min(requested, 8u);
+#if defined(__SWITCH__)
+            // The main thread is routinely pinned to core 0 (mask=0x1) even
+            // when an Application process owns more cores, so its affinity is
+            // not the process limit.  Application mode gets three cores; the
+            // per-worker pin below will fail loudly if that is not true.
+            if (core_mask_ <= 1u)
+                requested = appletGetAppletType() == AppletType_Application ? 3u : 1u;
+            requested = std::max(1u, std::min(requested, 4u));
+#endif
         }
+        std::fprintf(stderr, "[tow1-ge] raster participants=%u (detected=%u mask=0x%X)\n",
+                     requested, detected, core_mask_);
         worker_count_ = std::max(1u, std::min(requested, kMaxThreads));
         if (worker_count_ <= 1u) return;
         workers_.reserve(worker_count_ - 1u);
-        for (unsigned index = 1u; index < worker_count_; ++index)
-            workers_.emplace_back([this, index] { worker_loop(index); });
+        for (unsigned index = 1u; index < worker_count_; ++index) {
+            workers_.emplace_back([this, index] {
+#if defined(__SWITCH__)
+                // Pin worker N to core N; the caller keeps core 0.  Without
+                // this all Switch threads landed on one core and the pool was
+                // slower than the serial path.
+                const Result rc = svcSetThreadCoreMask(
+                    threadGetCurHandle(), static_cast<s32>(index), 1u << index);
+                if (R_FAILED(rc))
+                    std::fprintf(stderr,
+                                 "[tow1-ge] pin worker %u to core %u failed: 0x%X\n",
+                                 index, index, rc);
+#endif
+                worker_loop(index);
+            });
+        }
     }
 
     ~RowWorkerPool() {
@@ -528,6 +607,7 @@ private:
     std::atomic<std::uint64_t> generation_{};
     std::atomic<bool> stopping_{};
     unsigned worker_count_{1u};
+    std::uint32_t core_mask_{};
 };
 
 float decode_float24(std::uint32_t data) noexcept {
@@ -2062,6 +2142,39 @@ TextureSetup make_texture_setup_for_level(const psprecomp::GuestMemory &memory, 
     setup.pixels = memory.raw_pointer(setup.base, static_cast<std::size_t>(span));
     setup.clut_pixels = memory.raw_pointer(setup.clut_base,
                                            (setup.clut_wrap_mask + 1u) * setup.clut_entry_bytes);
+    if (std::getenv("PSPRECOMP_TOW1_TEX_DIAG") != nullptr) {
+        static std::uint32_t last_base = 0xFFFFFFFFu;
+        static unsigned dumps = 0u;
+        if (setup.base != last_base && dumps < 12u) {
+            last_base = setup.base;
+            ++dumps;
+            std::cerr << "[tow1-tex] fmt=" << setup.format
+                      << " size=" << setup.width << "x" << setup.height
+                      << " bufw=" << setup.buffer_width
+                      << " swz=" << setup.swizzled
+                      << " base=" << psprecomp::hex32(setup.base)
+                      << " clut=" << psprecomp::hex32(setup.clut_base)
+                      << " clutfmt=" << setup.clut_format
+                      << " clutshift=" << setup.clut_shift
+                      << " clutmask=" << setup.clut_mask
+                      << " clutstart=" << setup.clut_start << "\n";
+            for (std::uint32_t i = 0u; i < 8u; ++i) {
+                const Color c = read_clut(memory, commands, i);
+                std::cerr << "  pal[" << i << "]="
+                          << static_cast<unsigned>(c.r) << ","
+                          << static_cast<unsigned>(c.g) << ","
+                          << static_cast<unsigned>(c.b) << ","
+                          << static_cast<unsigned>(c.a) << "\n";
+            }
+            const std::uint8_t *raw = memory.raw_pointer(setup.base, 16u);
+            if (raw != nullptr) {
+                std::cerr << "  tex[0..15]=";
+                for (std::uint32_t i = 0u; i < 16u; ++i)
+                    std::cerr << psprecomp::hex32(raw[i]) << " ";
+                std::cerr << "\n";
+            }
+        }
+    }
     return setup;
 }
 
@@ -2387,6 +2500,21 @@ Color lerp_color(Color a, Color b, float t) noexcept {
     const __m128i packed8 = _mm_packus_epi16(packed16, _mm_setzero_si128());
     const std::uint32_t packed = static_cast<std::uint32_t>(_mm_cvtsi128_si32(packed8));
     return std::bit_cast<Color>(packed);
+#elif PSPRECOMP_GE_NEON
+    // r,g,b,a occupy lanes 0..3 of the 32-bit Color value, matching the SSE
+    // set_ps order above.  Widen to 32-bit lanes, interpolate, round toward
+    // zero with +0.5 and saturate-pack back to bytes.
+    const uint8x8_t a8 = vreinterpret_u8_u32(vdup_n_u32(std::bit_cast<std::uint32_t>(a)));
+    const uint8x8_t b8 = vreinterpret_u8_u32(vdup_n_u32(std::bit_cast<std::uint32_t>(b)));
+    const float32x4_t av = vcvtq_f32_u32(vmovl_u16(vget_low_u16(vmovl_u8(a8))));
+    const float32x4_t bv = vcvtq_f32_u32(vmovl_u16(vget_low_u16(vmovl_u8(b8))));
+    const float32x4_t result =
+        vaddq_f32(av, vmulq_f32(vsubq_f32(bv, av), vdupq_n_f32(t)));
+    const int32x4_t rounded =
+        vcvtq_s32_f32(vaddq_f32(result, vdupq_n_f32(0.5f)));
+    const int16x4_t packed16 = vqmovn_s32(rounded);
+    const uint8x8_t packed8 = vqmovun_s16(vcombine_s16(packed16, packed16));
+    return std::bit_cast<Color>(vget_lane_u32(vreinterpret_u32_u8(packed8), 0u));
 #else
     auto channel = [t](std::uint8_t x, std::uint8_t y) {
         return round_clamp_to_byte(static_cast<float>(x) + (static_cast<float>(y) - x) * t);
@@ -3276,8 +3404,14 @@ bool write_fragment(psprecomp::GuestMemory &memory,
         !depth_test_and_write(memory, setup, x, y, z, setup.clear_mode && setup.clear_depth))
         return false;
 
-    if (setup.texture_enabled && !setup.clear_mode)
-        source = apply_texture_function(source, sample_texture(memory, setup.texture, u, v), setup);
+    if (setup.texture_enabled && !setup.clear_mode) {
+        // Diagnostic: isolate texture-sampling cost from the rest of the
+        // fragment pipeline. Produces wrong colours; measurement only.
+        static const bool skip_texture =
+            std::getenv("PSPRECOMP_GE_SKIP_TEXTURE") != nullptr;
+        if (!skip_texture)
+            source = apply_texture_function(source, sample_texture(memory, setup.texture, u, v), setup);
+    }
     if (!setup.clear_mode && !alpha_test(source, setup)) return false;
     if (!depth_before_shading &&
         !depth_test_and_write(memory, setup, x, y, z, setup.clear_mode && setup.clear_depth))
@@ -3347,6 +3481,11 @@ struct PreparedScreenTriangle {
     __m128 edge_ay{};
     __m128 edge_dx{};
     __m128 edge_dy{};
+#elif PSPRECOMP_GE_NEON
+    float32x4_t edge_ax{};
+    float32x4_t edge_ay{};
+    float32x4_t edge_dx{};
+    float32x4_t edge_dy{};
 #endif
 };
 
@@ -3595,6 +3734,15 @@ bool prepare_screen_triangle(const std::array<std::uint32_t, 256> &commands,
     prepared.edge_ay = _mm_set_ps(0.0f, a.y, c.y, b.y);
     prepared.edge_dx = _mm_set_ps(0.0f, b.x - a.x, a.x - c.x, c.x - b.x);
     prepared.edge_dy = _mm_set_ps(0.0f, b.y - a.y, a.y - c.y, c.y - b.y);
+#elif PSPRECOMP_GE_NEON
+    const float edge_ax[4]{b.x, c.x, a.x, 0.0f};
+    const float edge_ay[4]{b.y, c.y, a.y, 0.0f};
+    const float edge_dx[4]{c.x - b.x, a.x - c.x, b.x - a.x, 0.0f};
+    const float edge_dy[4]{c.y - b.y, a.y - c.y, b.y - a.y, 0.0f};
+    prepared.edge_ax = vld1q_f32(edge_ax);
+    prepared.edge_ay = vld1q_f32(edge_ay);
+    prepared.edge_dx = vld1q_f32(edge_dx);
+    prepared.edge_dy = vld1q_f32(edge_dy);
 #endif
     return true;
 }
@@ -3688,12 +3836,19 @@ void rasterize_prepared_triangle_rows(psprecomp::GuestMemory &memory,
     const __m128 area_vector = _mm_set1_ps(triangle.area);
     const __m128 zero_vector = _mm_setzero_ps();
     const bool positive_area = triangle.area > 0.0f;
+#elif PSPRECOMP_GE_NEON
+    const float32x4_t area_vector = vdupq_n_f32(triangle.area);
+    const float32x4_t zero_vector = vdupq_n_f32(0.0f);
+    const bool positive_area = triangle.area > 0.0f;
 #endif
     for (std::int32_t y = row_first; y <= row_last; ++y) {
         const float py = static_cast<float>(y) + 0.5f;
 #if PSPRECOMP_GE_X86_SIMD
         const __m128 edge_y_term = _mm_mul_ps(
             _mm_sub_ps(_mm_set1_ps(py), triangle.edge_ay), triangle.edge_dx);
+#elif PSPRECOMP_GE_NEON
+        const float32x4_t edge_y_term = vmulq_f32(
+            vsubq_f32(vdupq_n_f32(py), triangle.edge_ay), triangle.edge_dx);
 #endif
         for (std::int32_t x = triangle.min_x; x <= triangle.max_x; ++x) {
             const float px = static_cast<float>(x) + 0.5f;
@@ -3711,6 +3866,19 @@ void rasterize_prepared_triangle_rows(psprecomp::GuestMemory &memory,
             l0 = barycentric[0];
             l1 = barycentric[1];
             l2 = barycentric[2];
+#elif PSPRECOMP_GE_NEON
+            const float32x4_t edges = vsubq_f32(
+                vmulq_f32(vsubq_f32(vdupq_n_f32(px), triangle.edge_ax), triangle.edge_dy),
+                edge_y_term);
+            const uint32x4_t outside = positive_area
+                ? vcltq_f32(edges, zero_vector)
+                : vcgtq_f32(edges, zero_vector);
+            if ((vgetq_lane_u32(outside, 0u) | vgetq_lane_u32(outside, 1u) |
+                 vgetq_lane_u32(outside, 2u)) != 0u) continue;
+            const float32x4_t barycentric = vdivq_f32(edges, area_vector);
+            l0 = vgetq_lane_f32(barycentric, 0u);
+            l1 = vgetq_lane_f32(barycentric, 1u);
+            l2 = vgetq_lane_f32(barycentric, 2u);
 #else
             const float e0 = edge_function(b, c, px, py);
             const float e1 = edge_function(c, a, px, py);
@@ -4670,6 +4838,27 @@ bool render_ge_primitive(psprecomp::GuestMemory &memory,
         if (collect_diagnostic_stats) stats.decoded_vertices += decoded_vertices.size();
         }
 
+        if (std::getenv("PSPRECOMP_TOW1_TITLE_GE") != nullptr &&
+            tow1::window_post_osk_present_count() > 3600u) {
+            static unsigned vertex_dumps = 0u;
+            if (vertex_dumps < 6u) {
+                ++vertex_dumps;
+                std::cerr << "[tow1-title-verts] prim="
+                          << psprecomp::hex32(primitive_data)
+                          << " type=" << primitive << " count=" << count
+                          << " decoded=" << decoded_vertices.size() << "\n";
+                for (std::size_t i = 0u;
+                     i < decoded_vertices.size() && i < 8u; ++i) {
+                    const GeGpuVertex &v = decoded_vertices[i];
+                    std::cerr << "  v" << i
+                              << " x=" << v.x << " y=" << v.y
+                              << " z=" << v.z << " w=" << v.w
+                              << " u=" << v.u << " v=" << v.v
+                              << " rgba=" << psprecomp::hex32(v.rgba) << "\n";
+                }
+            }
+        }
+
         const std::uint32_t alpha_control = pack_gpu_alpha_control(effective_draw);
         const std::uint32_t fog_control = pack_gpu_fog_control(effective_draw);
         std::uint32_t transform_control = 1u;
@@ -4821,6 +5010,30 @@ bool render_ge_primitive(psprecomp::GuestMemory &memory,
             record_clip_vertex(stats, vertex);
             if (layout.through) record_screen_vertex(stats, vertex);
             vertices.push_back(vertex);
+        }
+    }
+
+    if (std::getenv("PSPRECOMP_TOW1_TITLE_GE") != nullptr &&
+        tow1::window_post_osk_present_count() > 3600u) {
+        static unsigned legacy_vertex_dumps = 0u;
+        if (legacy_vertex_dumps < 6u) {
+            ++legacy_vertex_dumps;
+            std::cerr << "[tow1-title-verts] prim=" << psprecomp::hex32(primitive_data)
+                      << " type=" << primitive << " count=" << count
+                      << " stride=" << layout.stride
+                      << " decoded=" << vertices.size()
+                      << " vaddr=" << psprecomp::hex32(vertex_address) << "\n";
+            for (std::size_t i = 0u; i < vertices.size() && i < 8u; ++i) {
+                const Vertex &v = vertices[i];
+                std::cerr << "  v" << i
+                          << " x=" << v.x << " y=" << v.y
+                          << " z=" << v.z << " w=" << v.w
+                          << " u=" << v.u << " v=" << v.v
+                          << " rgba=" << static_cast<unsigned>(v.color.r) << ","
+                          << static_cast<unsigned>(v.color.g) << ","
+                          << static_cast<unsigned>(v.color.b) << ","
+                          << static_cast<unsigned>(v.color.a) << "\n";
+            }
         }
     }
 

@@ -132,6 +132,7 @@ struct AtracPlayer::Impl {
     }
 
     bool append_frame(AVFrame *decoded) {
+#if LIBAVCODEC_VERSION_MAJOR >= 59
         if (decoded->sample_rate <= 0 || decoded->ch_layout.nb_channels <= 0)
             return false;
         AVChannelLayout out_layout{};
@@ -147,6 +148,21 @@ struct AtracPlayer::Impl {
         } else {
             av_channel_layout_uninit(&out_layout);
         }
+#else
+        // FFmpeg 4.x (the devkitPro portlib build) predates AVChannelLayout.
+        const int channels = decoded->channels;
+        if (decoded->sample_rate <= 0 || channels <= 0) return false;
+        if (resampler == nullptr) {
+            const std::int64_t in_layout = decoded->channel_layout != 0u
+                ? static_cast<std::int64_t>(decoded->channel_layout)
+                : av_get_default_channel_layout(channels);
+            resampler = swr_alloc_set_opts(
+                nullptr, AV_CH_LAYOUT_STEREO, AV_SAMPLE_FMT_S16, decoded->sample_rate,
+                in_layout, static_cast<AVSampleFormat>(decoded->format),
+                decoded->sample_rate, 0, nullptr);
+            if (resampler == nullptr || swr_init(resampler) < 0) return false;
+        }
+#endif
 
         const int max_samples = static_cast<int>(av_rescale_rnd(
             swr_get_delay(resampler, decoded->sample_rate) + decoded->nb_samples,
@@ -245,7 +261,12 @@ bool AtracPlayer::open(const std::string &path, std::string &error) {
     // container parameters, so provide them before opening the decoder.
     impl_->codec->sample_rate = 44100;
     impl_->codec->block_align = block_align;
+#if LIBAVCODEC_VERSION_MAJOR >= 59
     av_channel_layout_default(&impl_->codec->ch_layout, 2);
+#else
+    impl_->codec->channels = 2;
+    impl_->codec->channel_layout = AV_CH_LAYOUT_STEREO;
+#endif
     if (avcodec_open2(impl_->codec, decoder, nullptr) < 0) {
         error = "ATRAC3+ decoder open failed";
         close();

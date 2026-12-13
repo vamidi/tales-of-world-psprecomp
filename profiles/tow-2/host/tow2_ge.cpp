@@ -5,6 +5,7 @@
 #include "psprecomp/common.hpp"
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <deque>
@@ -394,7 +395,26 @@ void execute_ge_list(psprecomp::Runtime &runtime, std::uint32_t list,
     const std::uint64_t pixels_before = g_pixels_written;
     const std::uint64_t triangles_before = g_triangles;
     const std::uint64_t commands_before = g_commands_executed;
+    // Time split between the guest CPU and the software rasterizer.  On slow
+    // targets (the Switch build, or an emulator running it) this separates
+    // "the game logic is slow" from "the GE pixel loop is slow".
+    static const bool time_diag =
+        std::getenv("PSPRECOMP_TOW2_GE_TIME_DIAG") != nullptr;
+    static std::uint64_t timed_lists = 0u;
+    static double timed_ms = 0.0;
+    const auto started = std::chrono::steady_clock::now();
     (void)run_list(runtime, list, stall);
+    if (time_diag) {
+        const double ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - started).count();
+        timed_ms += ms;
+        if ((++timed_lists % 30u) == 0u) {
+            std::cerr << "[tow2-ge-time] lists=" << timed_lists
+                      << " avg_ms=" << (timed_ms / 30.0)
+                      << " last_ms=" << ms << "\n";
+            timed_ms = 0.0;
+        }
+    }
     if (ge_stats()) {
         std::cerr << "[tow2-ge-stats] list=" << psprecomp::hex32(list)
                   << " commands=" << (g_commands_executed - commands_before)

@@ -70,6 +70,49 @@ Last verified result:
 - The run then continues to the dispatch limit at `0x08A5F69C` without a
   guest fault when the mount/find probes are disabled.
 
+## Nintendo Switch port — Tow2NX (2026-11-26)
+
+The tow-1 Switch layer was generalised and reused. Host layout:
+
+- `host/tow2_bootstrap.{hpp,cpp}` — ELF load / HLE / generated registry /
+  runtime loop shared by both platforms. Uses the `std::error_code`
+  `is_regular_file`/`exists` overloads newlib needs.
+- `host/tow2_window.cpp` — platform-neutral pixel conversion, PPM dumps,
+  vsync pacing and input overrides.
+- `host/tow2_presenter.hpp` — presenter boundary.
+- `host/tow2_window_win32.cpp` — Win32 window + keyboard→pad.
+- `host/nx/tow2_window_nx.cpp` — libnx linear framebuffer, 2× blit,
+  `PadState` input, `guest_fps` log.
+- `host/tow2_hostfont.{hpp,win32.cpp}`, `host/nx/tow2_hostfont_nx.cpp` — the
+  sceLibFont glyph rasterizer split out of `tow2_hle.cpp` (GDI / FreeType).
+- `host/nx/nx_main.cpp`, `host/nx/nx_platform.{hpp,cpp}` — `sdmc:/switch/tow2`,
+  `logs/tow2.log` + `tow2.err.log`, `tow2.cfg` → `setenv`,
+  `appletLockExit` + `NoSuspend`, `UINT64_MAX` dispatch cap.
+
+FFmpeg portlibs are 4.4 (`LIBAVCODEC_VERSION_MAJOR 58`): `tow2_mpeg.cpp` uses
+the `file:` URL prefix off Windows and a non-const `AVCodec*`;
+`tow2_atrac.cpp` guards `AVChannelLayout`/`ch_layout`/`swr_alloc_set_opts2` and
+falls back to `channels`/`channel_layout`/`swr_alloc_set_opts`. Both
+`ff_h264_decoder` and `ff_atrac3p_decoder` are present in `libavcodec.a`.
+
+`host/ge/ge_renderer.cpp` now defaults to 4 raster participants on
+`__SWITCH__` (8 on desktop) and logs `[tow2-ge] raster participants=N`.
+`tow2_ge.cpp` adds `PSPRECOMP_TOW2_GE_TIME_DIAG=1` (`[tow2-ge-time]`).
+
+Build: `cmd /c profiles\tow-2\scripts\build-nx.bat` →
+`out/tow-2-nx/Tow2NX.nro` (98.9 MB). Install:
+`powershell -File profiles\tow-2\scripts\install-nx.ps1 -SdRoot <Eden sdmc> -Game`
+(`-Junction` links `game/` instead of copying 1.4 GB).
+
+Eden result: `Tow2NX.nro` boots, registers `libfile.prx` at `0x08000000`, loads
+the ELF (222,494 registered functions, 38,213 analyzer seeds), decodes the
+opening movie and renders the title screen with no missing AOT/HLE. Evidence:
+`progress/nx-evidence/`. Title runs at ~5.9 guest FPS under Eden with 4 raster
+participants (~160 ms/GE list); 8 participants is worse (~300 ms), so 4 stays
+the default.
+
+Details and the full measurement tables: [`SWITCH_PORT_PLAN.md`](SWITCH_PORT_PLAN.md).
+
 ## EZBIND and the title archive (2026-11-17)
 
 Decoded from `title/title.arc` and the engine code; `EZBIND` is a plain

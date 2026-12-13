@@ -11,8 +11,8 @@
 
 - PSPRecomp path: `D:\Personal\C++\tales-of-world-psprecomp`
 - Git branch / commit: `master` / `bbc01a0`
-- Working tree: tow-1 host changes for font, OSK, MsgDialog, Fpl, SAS end
-  flag, Atrac3plus stubs, pad script, and diagnostics; docs conversion in
+- Working tree: tow-1 host changes for audio (`sceAudio`/SAS/Atrac), font,
+  OSK, MsgDialog, Fpl, pad script, and diagnostics; docs conversion in
   progress.
 - OS / compiler / generator: Windows / MSVC 14.51 / Ninja
 - Build directories: `out/framework`, `out/tow-1`
@@ -57,10 +57,25 @@ Framework regression:
 ctest --test-dir out\framework -C Release --output-on-failure
 ```
 
+Nintendo Switch build (see [`SWITCH_PORT_PLAN.md`](SWITCH_PORT_PLAN.md)):
+
+```bat
+cmd /c profiles\tow-1\scripts\build-nx.bat
+powershell -File profiles\tow-1\scripts\install-nx.ps1 -SdRoot E:\ -Game
+```
+
+The Switch target reuses the same AOT corpus and HLE; only the presenter
+(libnx framebuffer), input (`PadState`) and font (FreeType) are platform
+specific. Logs land in `sdmc:/switch/tow1/logs/`.
+
 Last verified result:
 
 - `Tow1Native` builds (`BUILD OK`).
 - `psprecomp_tests` 1/1 passed after the current HLE/GE diagnostic batch.
+- Audio (2026-11-27): opening movie non-silent on PC (RMS 9.5k) and in Eden
+  via audout 48 kHz (115 s dump, RMS ~8k); title/menu BGM driven by a 32-voice
+  SAS VAG synth; standalone `sceAtrac3plus` decoded the full 4:15 `credit.at3`
+  (11,284,480 samples, RMS 6237).  Paced runs: 0 ring overflows.
 - Menu frame 5000: NEW GAME / CONTINUE / OPTIONS.
 - Notice/dialogue frame 10000: host-font text renders.
 - Character-creation frame 15000: skin-color screen renders.
@@ -150,7 +165,7 @@ Last verified result:
   364k, `sceSasGetEndFlag` 247k, `sceSasGetEnvelopeHeight` 265k,
   `sceDisplaySetFrameBuf` 15.5k.
 
-## Port coverage (2026-11-18)
+## Port coverage (2026-11-27)
 
 A single percentage would mix unrelated layers. Use this scorecard instead;
 `scripts/port_status.ps1` prints it and checks that the evidence files exist.
@@ -163,16 +178,17 @@ A single percentage would mix unrelated layers. Use this scorecard instead;
 | CPU / VFPU / runtime | **working through tested scenes** | boot, title, character creation, field, battle, town, guild; no missing-AOT stop in the 61 logs |
 | GE rasterizer | **working through tested scenes** | title/movie, field, battle, town, guild; 0 command-limit warnings in the 61 logs |
 | Input / presenter | **working** | visible Win32 window plus scripted pad input; `tow1_visible_*.png` |
-| Movie / Atrac3+ | **real for the opening movie** | FFmpeg H.264 + PMF Atrac3+ decode |
-| SAS / BGM / voice | **stub** | silent `sceSasCore`; `sceAtrac3plus` game streams are silent |
+| Movie / Atrac3+ | **real** | FFmpeg H.264 + PMF Atrac3+ decode; standalone RIFF/AT3+ streams |
+| SAS / BGM / voice | **real (title verified)** | VAG/ADSR synth, 32 voices; title BGM and SFX path; field route not re-captured |
+| Host audio output | **real** | waveOut (PC) / audout 48 kHz (Switch); WAV verification dump |
 | Save / load | **stub** | savedata dialog completes headlessly; no real file save/load |
 | Network / ad-hoc | **deferred** | 31 imports across `sceNet*` / Adhoc libraries |
 | Automated regression | **thin** | `psprecomp_tests` 1/1 passed; gameplay is verified by frame captures |
 | Story/gameplay milestones | **12/13 verified** | prologue through the Ailily guild cutscene; guild quest counter pending |
 
 Strict definition of "playable": the port is **not yet end-to-end playable**.
-The complete main story, real audio, and real save/load are not verified.
-The working slice is:
+The complete main story, field-by-field audio verification, and real save/load
+are not verified.  The working slice is:
 
 ```text
 boot -> title -> character creation -> field -> first battle ->
@@ -268,15 +284,17 @@ Implemented or stubbed for single-player:
 - `sceDisplay`, `sceGe_user`, software GE rasterizer, Win32 presenter;
 - `sceMpeg` + FFmpeg H.264, `tow1_atrac` PMF Atrac3+;
 - `sceLibFont` host glyph rendering (L4/8bpp, 26.6 metrics);
-- `sceSasCore` silent bookkeeping + key-on/off and end-flag completion;
-- `sceAtrac3plus` silent stream stubs;
+- `sceSasCore` VAG/PS-ADPCM synth: pitch, L/R volume, loop markers, key-on/off,
+  one-shot end flags, simple ADSR + documented envelope curves;
+- `sceAtrac3plus` in-memory RIFF/AT3+ decode (FFmpeg `AVIOContext`), loop count,
+  sound-sample/loop-point queries;
 - `sceUtility` savedata headless stub, OSK headless completion, MsgDialog
   headless completion;
-- `sceAudio` silent output; controller and display.
+- `sceAudio` real output (channels 0–7 mixed with SAS), host waveOut/audout.
 
 Deferred/real-contract work:
 
-- real `sceSasCore` mixing/output and `sceAtrac3plus` BGM/voice;
+- SAS reverb/noise refinement and exact per-title ADSR calibration;
 - real `sceUtilitySavedata*` save/load;
 - real MsgDialog choices where the game branches on result;
 - `sceNet*` / `sceNetAdhoc*` / `sceNetAdhocMatching` / `sceNetAdhocctl`
@@ -287,9 +305,64 @@ Deferred/real-contract work:
 
 Recent source changes:
 
+- Movie -> title handoff (2026-11-28): fixed on PC.  Setting `init=0` on every
+  deferred `sceMpegAvcDecode` fixed the movie-start flicker but stranded the
+  title state machine at `0x08B180FC`.  The handler now writes `init=1` once a
+  frame has been decoded (so the initial black buffer is not presented) and the
+  pre-regression EOF/get-avc behavior is restored; 30 fps absolute pacing
+  preserved.  PC reaches the Notice/title screen at frame 5000 again; the NX
+  build in Eden does too, and an injected Cross dismisses the Notice and
+  advances to the next scene at frame 6000.  Remaining hardware-only: movie
+  tearing and button response at the Notice (480x272 VI double buffer and the
+  movie's alternating VRAM buffers; confirm Cross = Switch B).
+- Hardware title probe (2026-11-28): GE stops at lists=510 (logo) while the
+  guest presents ~47 fps black; dump at present 6000 is black.  Audio pacing
+  cap 5 ms and audio-disable did not help (disable stops at `cSoundManager`).
+  Next: file/module/heap/thread trace of the movie->title handoff on console.
+- Hardware follow-up (2026-11-28): title.arc and both PPTs open correctly on
+  console.  Wall-clock+timeslice crashed at 0x08821694 (null module queue);
+  wall-clock present yield alone left GE at 510.  Remaining waits: movie
+  `soundThread` delayed at 0x08B1B7A0 and `cSoundAtrac3` on ATRAC3_MESSAGE.
+  Next: soft-stop the movie audio at video EOF (without the 0x80618001 Atrac
+  error) so the sound thread completes.
+
+- `host/tow1_hle.cpp` (2026-11-28): movie skip now matches the guest:
+  `FUN_08b1ad88` reads the pad at `0x08B1B114` and skips on Select (0x1) or
+  Start (0x8), setting flag `0x08E949C=0xA`.  The host shortcut uses
+  `window_buttons() & 0x0009`, i.e. Switch Minus/Plus.
+- `host/tow1_hle.cpp` (2026-11-28): `sceMpegAvcDecode` **and**
+  `sceMpegGetAvcDecode` return `0x80618001` (`-0x7F9E7FFF`) at end of stream.
+  `FUN_08b1ad88` uses that value to leave the movie loop; returning 0 (or
+  keeping get-avc successful) caused the black-screen retry loop.  The Atrac
+  side (`sceMpegGetAtracAu` / `sceMpegAtracDecode`) now reports the same EOF
+  when its PCM is exhausted, and the host skip sets `g_atrac_eof` so the sound
+  thread stops with the video.
+- Switch hardware (2026-11-28): `svcGetThreadCoreMask` + GE worker pinning to
+  cores 1/2 (logo 80→27 ms, 10.7→29 fps); main thread deliberately left on
+  core 0 to keep guest threads serialized (widening it raced the presenter and
+  flickered); raw-pointer DMA/movie-write/presenter paths; `sceMpegAvcDecode`
+  deferred-frame `init=0` fix (removes movie-start flicker); FFmpeg decode back
+  to one thread (5.5 ms/frame); absolute 30 fps `sceMpegAvcDecode` schedule so
+  the movie no longer drifts behind real-time audio; presenter creates a
+  480×272 VI layer that Horizon scales to the full display (no CPU 2× blit,
+  no letterbox bars).
+- `host/ge/ge_renderer.cpp`: AArch64 NEON GE pixel kernels (edge test,
+  barycentric divide, `divide2/3/4`, `lerp_color`, `yield` spin hint).  The
+  Switch build previously used the scalar fallback for the whole pixel loop.
+  Measured on the boot logo list: 27 ms/list scalar → 16 ms/list NEON (Eden,
+  4 participants), 26.8 ms/frame ceiling → ~40 fps.  `PSPRECOMP_GE_SKIP_TEXTURE`
+  is a measurement-only switch; texture sampling is ~5 ms of the 16 ms.
+
+- `host/tow1_audio.hpp`, `host/tow1_audio_mix.cpp`,
+  `host/tow1_audio_win32.cpp`, `host/nx/tow1_audio_nx.cpp`: host output
+  backend (waveOut / audout), per-channel mixer, 44.1→48 kHz resample on
+  Switch, WAV dump and diagnostics.
+- `host/tow1_atrac_stream.cpp/.hpp`: in-memory RIFF/AT3+ decode via FFmpeg.
+- `host/tow1_hle.cpp`: real `sceAudio` output, VAG/ADSR `sceSasCore`, real
+  `sceAtrac3plus` streams; verified NIDs for all 9/25/5 imports.
+- `host/tow1_bootstrap.cpp`: stops the audio backend and finalises the WAV.
 - `host/tow1_hle.cpp`: host-font glyph drawing into guest image buffers;
-  OSK/MsgDialog headless HLE; Fpl; Atrac3plus stubs; SAS end flag; pad script;
-  title-ready and GE diagnostics.
+  OSK/MsgDialog headless HLE; Fpl; pad script; title-ready and GE diagnostics.
 - `host/tow1_ge.cpp`: configurable GE command limit.
 - `host/main.cpp`: HLE histogram report on `std::exit` diagnostics.
 - `CMakeLists.txt`: GDI/user32 link for host font rendering.
@@ -766,8 +839,8 @@ yet verified.
 | SysMemUserForUser | 6 | implemented |
 | ThreadManForUser | 44 | implemented incl. Fpl |
 | UtilsForUser | 8 | implemented (cache ops) |
-| sceAtrac3plus | 5 | silent stub; real decode pending |
-| sceAudio | 9 | silent bookkeeping |
+| sceAtrac3plus | 5 | real in-memory AT3+ decode (FFmpeg) |
+| sceAudio | 9 | real output + per-channel mixer |
 | sceCtrl | 2 | implemented |
 | sceDisplay | 9 | implemented |
 | sceDmac | 1 | implemented |
@@ -777,7 +850,7 @@ yet verified.
 | sceMpeg | 25 | implemented, FFmpeg |
 | sceNet* / Adhoc* | 31 | deferred (multiplayer) |
 | scePower | 2 | implemented |
-| sceSasCore | 25 | silent; end-flag fixed |
+| sceSasCore | 25 | real VAG/ADSR synth; title BGM verified |
 | sceSuspendForUser | 5 | implemented |
 | sceUmdUser | 7 | implemented |
 | sceUtility | 21 | OSK/MsgDialog/savedata headless; real save pending |

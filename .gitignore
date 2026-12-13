@@ -65,6 +65,17 @@ opencode.json
 imgui.ini
 logs/
 
+# Generated AOT corpus for a profile.  Rebuild it from the user's own dumped
+# executable with psp_recomp; it is derived output, not source.
+/profiles/*/generated/
+/profiles/*/generated_libfile/
+/town_arc_entries/
+
+# Local frame captures and trace scratch at the repository root
+/*.png
+/*.ppm
+/*.txt
+
 # Python
 __pycache__/
 *.pyc

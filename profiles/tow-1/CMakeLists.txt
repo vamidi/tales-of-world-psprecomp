@@ -10,15 +10,91 @@ if(NOT TOW1_GENERATED)
         "--auto profiles/tow-1/generated 0x08804000 0x2000")
 endif()
 
-add_executable(Tow1Native
-    host/main.cpp
+# Host code shared by the Windows and Switch executables: the portable runtime
+# entry, HLE, GE interpreter/rasterizer, presenter logic and movie playback.
+set(TOW1_COMMON_SOURCES
+    host/tow1_bootstrap.cpp
     host/tow1_hle.cpp
     host/tow1_mpeg.cpp
     host/tow1_atrac.cpp
+    host/tow1_atrac_stream.cpp
+    host/tow1_audio_mix.cpp
     host/tow1_ge.cpp
     host/tow1_window.cpp
     host/ge/ge_renderer.cpp
-    host/ge/vcs_stubs.cpp
+    host/ge/vcs_stubs.cpp)
+
+# ---------------------------------------------------------------------------
+# Nintendo Switch (devkitA64 / libnx)
+# ---------------------------------------------------------------------------
+if(NINTENDO_SWITCH)
+    add_executable(Tow1NX
+        host/nx/nx_main.cpp
+        host/nx/nx_platform.cpp
+        host/nx/tow1_window_nx.cpp
+        host/nx/tow1_hostfont_nx.cpp
+        host/nx/tow1_audio_nx.cpp
+        ${TOW1_COMMON_SOURCES}
+        ${TOW1_GENERATED})
+
+    target_include_directories(Tow1NX PRIVATE
+        "${TOW1_PROFILE_DIR}/host"
+        "${TOW1_PROFILE_DIR}/host/ge"
+        "${TOW1_PROFILE_DIR}/host/nx"
+        "${TOW1_PROFILE_DIR}/generated"
+        "${DEVKITPRO}/portlibs/switch/include/freetype2")
+
+    # FFmpeg and FreeType come from devkitPro portlibs; the platform module
+    # already adds -L${DEVKITPRO}/portlibs/switch/lib.  A link group resolves
+    # the static archives' circular dependencies (FreeType -> libpng -> z).
+    target_link_libraries(Tow1NX PRIVATE
+        psprecomp_core
+        -Wl,--start-group
+        avformat avcodec avutil swscale swresample
+        freetype png16 z bz2
+        -Wl,--end-group)
+
+    target_compile_options(Tow1NX PRIVATE -Wall -Wextra -Wno-unused-parameter)
+
+    # Host debug info for on-console GDB (generated units stay -g0 below).
+    set_source_files_properties(${TOW1_COMMON_SOURCES} PROPERTIES COMPILE_OPTIONS "-g")
+
+    # Bring-up level: the corpus is 655 very large translation units and -O2
+    # multiplies both compile time and compiler RAM.  Raise it per unit only
+    # after the port boots.
+    set(TOW1_NX_GENERATED_OPT "-O1" CACHE STRING
+        "Optimization flags for the Switch generated AOT units")
+    set_source_files_properties(${TOW1_GENERATED} PROPERTIES COMPILE_OPTIONS
+        "${TOW1_NX_GENERATED_OPT};-g0;-Wno-everything")
+
+    # devkitPro's CMake helpers are not usable from this custom toolchain, so
+    # the NACP + NRO are produced directly with the switch-tools binaries.
+    find_program(NX_NACPTOOL nacptool HINTS "${DEVKITPRO}/tools/bin" REQUIRED)
+    find_program(NX_ELF2NRO elf2nro HINTS "${DEVKITPRO}/tools/bin" REQUIRED)
+    set(NX_NACP "${CMAKE_BINARY_DIR}/Tow1NX.nacp")
+    set(NX_NRO "${CMAKE_BINARY_DIR}/Tow1NX.nro")
+    add_custom_command(TARGET Tow1NX POST_BUILD
+        COMMAND "${NX_NACPTOOL}" --create
+                "Tales of the World: Radiant Mythology"
+                "PSPRecomp" "0.1.0" "${NX_NACP}"
+        COMMAND "${NX_ELF2NRO}" "$<TARGET_FILE:Tow1NX>" "${NX_NRO}"
+                "--nacp=${NX_NACP}"
+        COMMENT "Creating Tow1NX.nro"
+        VERBATIM)
+    set_target_properties(Tow1NX PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+    return()
+endif()
+
+# ---------------------------------------------------------------------------
+# Windows desktop build
+# ---------------------------------------------------------------------------
+add_executable(Tow1Native
+    host/main.cpp
+    host/tow1_window_win32.cpp
+    host/tow1_hostfont_win32.cpp
+    host/tow1_audio_win32.cpp
+    ${TOW1_COMMON_SOURCES}
     ${TOW1_GENERATED})
 
 target_include_directories(Tow1Native PRIVATE
@@ -64,6 +140,7 @@ target_link_libraries(Tow1Native PRIVATE
     psprecomp_core
     $<$<PLATFORM_ID:Windows>:gdi32>
     $<$<PLATFORM_ID:Windows>:user32>
+    $<$<PLATFORM_ID:Windows>:winmm>
     "${FFMPEG_AVFORMAT_LIBRARY}"
     "${FFMPEG_AVCODEC_LIBRARY}"
     "${FFMPEG_AVUTIL_LIBRARY}"

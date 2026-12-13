@@ -1,8 +1,11 @@
 ﻿#include "tow1_hle.h"
 #include "tow1_atrac.hpp"
+#include "tow1_atrac_stream.hpp"
+#include "tow1_audio.hpp"
 #include "tow1_ge.hpp"
 #include "tow1_mpeg.hpp"
 #include "tow1_window.hpp"
+#include "tow1_hostfont.hpp"
 #include "psprecomp/common.hpp"
 #include "psprecomp/elf32.hpp"
 
@@ -24,13 +27,6 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
-
-#if defined(_WIN32)
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#endif
 
 namespace tow1 {
 namespace {
@@ -196,17 +192,380 @@ bool g_volatile_memory_locked = false;
 
 std::array<bool, 8> g_audio_channel_reserved{};
 std::array<std::uint32_t, 8> g_audio_channel_samples{};
+std::array<std::uint32_t, 8> g_audio_channel_format{};   // 0 = mono, 1 = stereo
+std::array<std::uint32_t, 8> g_audio_channel_volume_l{};
+std::array<std::uint32_t, 8> g_audio_channel_volume_r{};
+std::uint32_t g_audio_rate = 44100u;
+bool g_audio_started = false;
+std::uint32_t g_sas_last_output = 0u;
+bool g_sas_guest_outputs = false;
+std::array<std::uint32_t, 8> g_sas_output_history{};
+std::size_t g_sas_output_history_index = 0u;
+
+constexpr std::uint32_t kSasEnvelopeMax = 0x40000000u;
+constexpr std::uint32_t kSasVolumeMax = 0x1000u;
+
+struct SasVoice {
+    std::uint32_t vag_addr{};
+    std::uint32_t vag_size{};
+    bool loop{};
+    bool keyed{};
+    bool releasing{};
+    bool paused{};
+    bool configured{};
+    bool noise{};
+    int pitch{0x1000};
+    int volume_l{static_cast<int>(kSasVolumeMax)};
+    int volume_r{static_cast<int>(kSasVolumeMax)};
+    std::uint32_t attack_rate{0x40000000u};
+    std::uint32_t decay_rate{0x40000000u};
+    std::uint32_t sustain_rate{0u};
+    std::uint32_t release_rate{0x40000000u};
+    std::uint32_t attack_type{0u};  // 0 linear+, 1 linear-, 2 bent, 3 exp-, 4 exp+, 5 direct
+    std::uint32_t decay_type{1u};
+    std::uint32_t sustain_type{1u};
+    std::uint32_t release_type{1u};
+    std::uint32_t sustain_level{kSasEnvelopeMax};
+    int noise_clock{};
+    std::uint32_t lfsr{0x1234567u};
+    double envelope{0.0};
+    int envelope_state{}; // 0 off, 1 attack, 2 decay, 3 sustain, 4 release
+    int warmup{};
+    std::vector<std::int16_t> samples;
+    std::size_t loop_start{};
+    std::size_t loop_end{};
+    double position{0.0};
+};
 
 struct SasState {
     std::uint32_t core{};
-    std::int32_t grain{};
-    std::int32_t max_voices{};
-    std::int32_t output_mode{};
-    std::int32_t sample_rate{};
+    std::int32_t grain{256};
+    std::int32_t max_voices{32};
+    std::int32_t output_mode{0}; // 0 = stereo interleaved, 1 = 4 planar
+    std::int32_t sample_rate{44100};
     std::uint32_t voice_mask{};
     std::uint32_t end_mask{};
+    std::uint32_t pause_mask{};
+    std::array<SasVoice, 32> voices{};
 };
 SasState g_sas;
+
+struct AtracSlot {
+    std::unique_ptr<tow1::Atrac3Stream> stream;
+    bool end_reported{};
+};
+std::unordered_map<std::int32_t, AtracSlot> g_atrac_streams;
+std::int32_t g_next_atrac_id = 0;
+
+bool audio_disabled() {
+    static const bool disabled =
+        std::getenv("PSPRECOMP_TOW1_AUDIO_DISABLE") != nullptr;
+    return disabled;
+}
+
+void ensure_audio_started() {
+    if (g_audio_started) return;
+    g_audio_started = true;
+    // Diagnostic: run the guest audio state machine without the host device or
+    // pacing.  Used to isolate real-audout timing on the console.
+    if (audio_disabled()) return;
+    tow1::audio::start(static_cast<int>(g_audio_rate), 2);
+}
+
+// Base grain duration plus host-side backpressure and a small prebuffer.
+// The guest's audio clock is virtual, so a busy movie/GE thread can either
+// enqueue too fast (overflow/chop) or stall long enough to starve the device.
+// Keep a target queue: below it, let the sound thread run ahead; above it,
+// stretch the guest's delay so other threads run and the device catches up.
+std::uint32_t max_audio_delay_us() {
+    static const std::uint32_t value = [] {
+        const char *text = std::getenv("PSPRECOMP_TOW1_AUDIO_MAX_DELAY_US");
+        if (text == nullptr || *text == '\0') return 250000u;
+        return static_cast<std::uint32_t>(std::strtoul(text, nullptr, 0));
+    }();
+    return value;
+}
+
+std::uint32_t audio_pacing_us(int port, std::uint32_t frames,
+                              std::uint32_t target_ms) {
+    if (audio_disabled()) return 0u;
+    const std::uint32_t rate = g_audio_rate != 0u ? g_audio_rate : 44100u;
+    const std::uint32_t base = (frames * 1000000u) / rate;
+    const std::size_t backlog = tow1::audio::detail::queued(port);
+    const std::size_t target =
+        (static_cast<std::size_t>(rate) * target_ms) / 1000u;
+    if (backlog < target) {
+        // Prebuffer: yield briefly, then let the sound thread enqueue ahead.
+        return 100u;
+    }
+    std::uint32_t microseconds = base;
+    if (backlog > target) {
+        const std::uint64_t extra =
+            (static_cast<std::uint64_t>(backlog - target) * 1000000u) / rate;
+        microseconds += static_cast<std::uint32_t>(
+            std::min<std::uint64_t>(extra, 250000u)); // cap the extra wait
+    }
+    return std::min(std::max<std::uint32_t>(microseconds, 100u), max_audio_delay_us());
+}
+
+std::uint32_t read_be32(const std::uint8_t *at) {
+    return (static_cast<std::uint32_t>(at[0]) << 24u) |
+           (static_cast<std::uint32_t>(at[1]) << 16u) |
+           (static_cast<std::uint32_t>(at[2]) << 8u) |
+           static_cast<std::uint32_t>(at[3]);
+}
+
+// Decode a PlayStation 4-bit ADPCM sample.  `data` points either at the VAG
+// header or directly at the blocks; `bytes` is the size the guest passed to
+// __sceSasSetVoice.
+bool decode_vag_sample(const psprecomp::GuestMemory &memory, std::uint32_t address,
+                       std::uint32_t bytes, SasVoice &voice) {
+    static const int kFilter[5][2] = {
+        {0, 0}, {60, 0}, {115, -52}, {98, -55}, {122, -60}};
+    voice.samples.clear();
+    voice.loop_start = 0;
+    voice.loop_end = 0;
+    if (address == 0u || bytes < 16u) return false;
+    if (!memory.contains(address, bytes)) return false;
+    const std::uint8_t *base = memory.raw_pointer(address, bytes);
+    if (base == nullptr) return false;
+    if (const char *dump_path = std::getenv("PSPRECOMP_TOW1_SAS_DUMP");
+        dump_path != nullptr && *dump_path != '\0') {
+        static int dump_index = 0;
+        if (dump_index < 4) {
+            std::ofstream dump(std::string(dump_path) + "." +
+                                   std::to_string(dump_index) + ".vag",
+                               std::ios::binary | std::ios::trunc);
+            dump.write(reinterpret_cast<const char *>(base),
+                       static_cast<std::streamsize>(bytes));
+            ++dump_index;
+        }
+    }
+
+    std::size_t offset = 0;
+    std::size_t data_size = bytes;
+    if (bytes >= 0x30u && std::memcmp(base, "VAGp", 4) == 0) {
+        const std::uint32_t declared = read_be32(base + 0x0Cu);
+        offset = 0x30u;
+        if (declared != 0u && declared <= bytes - offset)
+            data_size = declared;
+        else
+            data_size = bytes - offset;
+    }
+
+    std::size_t blocks = data_size / 16u;
+    if (blocks == 0u) return false;
+    // 64K blocks ≈ 1.8M samples ≈ 3.6 MB of decoded PCM.  Anything larger is
+    // not an SAS voice on this platform.
+    if (blocks > 65536u) blocks = 65536u;
+
+    const bool loop_requested = voice.loop;
+    voice.samples.resize(blocks * 28u);
+    std::int32_t previous1 = 0;
+    std::int32_t previous2 = 0;
+    bool loop_start_found = false;
+    bool loop_end_found = false;
+    std::size_t out = 0;
+    for (std::size_t block_index = 0; block_index < blocks; ++block_index) {
+        const std::uint8_t *block = base + offset + block_index * 16u;
+        const std::uint8_t header = block[0];
+        const std::uint8_t flags = block[1];
+        // PlayStation VAG block flags: 0x07 = end, 0x06 = loop start marker,
+        // 0x03 = loop end marker.  0x01/0x02 appear in bank data and are not
+        // loop points.
+        if (flags == 0x07u) break;
+        if (flags == 0x06u) {
+            voice.loop_start = (block_index + 1u) * 28u;
+            loop_start_found = true;
+        }
+        if (flags == 0x03u) {
+            voice.loop_end = (block_index + 1u) * 28u;
+            loop_end_found = true;
+        }
+        int shift = header & 0x0Fu;
+        int filter = (header >> 4u) & 0x0Fu;
+        if (shift > 12) shift = 12;
+        if (filter > 4) filter = 0;
+        for (int index = 0; index < 28; ++index) {
+            const std::uint8_t byte = block[2u + static_cast<std::size_t>(index) / 2u];
+            int nibble = (index & 1) != 0 ? (byte >> 4u) : (byte & 0x0Fu);
+            if (nibble >= 8) nibble -= 16;
+            std::int32_t sample = nibble << 12;
+            sample >>= shift;
+            sample += (previous1 * kFilter[filter][0] +
+                       previous2 * kFilter[filter][1] + 32) >> 6;
+            if (sample > 32767) sample = 32767;
+            if (sample < -32768) sample = -32768;
+            previous2 = previous1;
+            previous1 = sample;
+            voice.samples[out++] = static_cast<std::int16_t>(sample);
+        }
+    }
+    voice.samples.resize(out);
+    if (voice.samples.empty()) return false;
+    if (!loop_start_found) voice.loop_start = 0;
+    if (!loop_end_found || voice.loop_end <= voice.loop_start)
+        voice.loop_end = voice.samples.size();
+    voice.loop = loop_requested && loop_start_found && loop_end_found &&
+                 voice.loop_start < voice.loop_end;
+    if (voice.loop && voice.loop_end < voice.samples.size())
+        voice.samples.resize(voice.loop_end);
+    return true;
+}
+
+std::uint32_t sas_simple_rate(int value) {
+    value &= 0x7F;
+    if (value == 0x7F) return 0u;
+    const int rate = ((7 - (value & 3)) << 26) >> (value >> 2);
+    return rate == 0 ? 1u : static_cast<std::uint32_t>(rate);
+}
+
+std::uint32_t sas_exponent_rate(int value) {
+    value &= 0x7F;
+    if (value == 0x7F) return 0u;
+    const int rate = ((7 - (value & 3)) << 24) >> (value >> 2);
+    return rate == 0 ? 1u : static_cast<std::uint32_t>(rate);
+}
+
+std::uint32_t sas_release_rate(std::uint32_t envelope2) {
+    const std::uint32_t n = envelope2 & 0x1Fu;
+    const bool linear = (envelope2 & 0x20u) == 0u;
+    if (n == 31u) return 0u;
+    if (linear) {
+        if (n == 30u) return 0x40000000u;
+        if (n == 29u) return 1u;
+        return 0x10000000u >> n;
+    }
+    if (n == 0u) return 0x7FFFFFFFu;
+    return 0x80000000u >> n;
+}
+
+std::uint32_t sas_decay_rate(std::uint32_t level) {
+    return level == 0u ? 0x7FFFFFFFu : (0x80000000u >> level);
+}
+
+std::uint32_t sas_simple_sustain_rate(std::uint32_t envelope2) {
+    const std::uint32_t type = (envelope2 >> 14u) & 3u;
+    if (type == 3u) return sas_exponent_rate(static_cast<int>(envelope2 >> 6u));
+    return sas_simple_rate(static_cast<int>(envelope2 >> 6u));
+}
+
+void sas_finish_voice(std::size_t index) {
+    SasVoice &voice = g_sas.voices[index];
+    voice.keyed = false;
+    voice.releasing = false;
+    voice.envelope = 0.0;
+    voice.envelope_state = 0;
+    g_sas.voice_mask &= ~(1u << index);
+    g_sas.end_mask |= 1u << index;
+}
+
+void sas_start_voice(std::size_t index) {
+    SasVoice &voice = g_sas.voices[index];
+    voice.keyed = true;
+    voice.releasing = false;
+    voice.position = 0.0; // play the intro, then wrap at the loop end
+    if (voice.samples.empty() && !voice.noise) {
+        sas_finish_voice(index);
+        return;
+    }
+    g_sas.voice_mask |= 1u << index;
+    g_sas.end_mask &= ~(1u << index);
+    voice.envelope = voice.configured ? 0.0
+                                      : static_cast<double>(kSasEnvelopeMax);
+    voice.envelope_state = voice.configured ? 1 : 3;
+    // The PSP inserts a short pitch-scaled silence at key-on so the first
+    // decoded sample does not click.
+    voice.warmup = (32 * voice.pitch >> 12) + 1;
+}
+
+void sas_key_off_voice(std::size_t index) {
+    SasVoice &voice = g_sas.voices[index];
+    if (voice.samples.empty() && !voice.noise) {
+        sas_finish_voice(index);
+        return;
+    }
+    if (!voice.keyed) return;
+    voice.releasing = true;
+    voice.envelope_state = 4;
+    if (voice.envelope <= 0.0) sas_finish_voice(index);
+}
+
+void sas_walk_curve(SasVoice &voice, std::uint32_t type, std::uint32_t rate) {
+    const std::int64_t maximum = static_cast<std::int64_t>(kSasEnvelopeMax);
+    const std::int64_t step = static_cast<std::int64_t>(rate);
+    std::int64_t height = static_cast<std::int64_t>(voice.envelope);
+    switch (type) {
+    case 0: // linear increase
+        height += step;
+        break;
+    case 1: // linear decrease
+        height -= step;
+        break;
+    case 2: // linear bent
+        height += height <= maximum * 3 / 4 ? step : step / 4;
+        break;
+    case 3: { // exponential decrease
+        std::int64_t delta = height - maximum;
+        delta += ((-delta) * step) >> 32;
+        height = delta + maximum - (step + 3) / 4;
+        break;
+    }
+    case 4: { // exponential increase
+        std::int64_t delta = height - maximum;
+        delta += ((-delta) * step) >> 32;
+        height = delta + 0x4000 + maximum;
+        break;
+    }
+    default: // direct
+        height = step;
+        break;
+    }
+    voice.envelope = static_cast<double>(
+        std::clamp<std::int64_t>(height, 0, maximum));
+}
+
+void sas_advance_envelope(SasVoice &voice) {
+    switch (voice.envelope_state) {
+    case 1: // attack
+        if (voice.attack_rate == 0u) {
+            voice.envelope = static_cast<double>(kSasEnvelopeMax);
+            voice.envelope_state = 2;
+            break;
+        }
+        sas_walk_curve(voice, voice.attack_type, voice.attack_rate);
+        if (voice.envelope >= static_cast<double>(kSasEnvelopeMax))
+            voice.envelope_state = 2;
+        break;
+    case 2: // decay
+        sas_walk_curve(voice, voice.decay_type, voice.decay_rate);
+        if (voice.envelope <= static_cast<double>(voice.sustain_level))
+            voice.envelope_state = 3;
+        break;
+    case 3: // sustain
+        sas_walk_curve(voice, voice.sustain_type, voice.sustain_rate);
+        if (voice.envelope <= 0.0) {
+            voice.envelope = 0.0;
+            voice.envelope_state = 4;
+        }
+        break;
+    case 4: // release
+        if (voice.release_rate == 0u) {
+            voice.envelope = 0.0;
+            voice.envelope_state = 0;
+            break;
+        }
+        sas_walk_curve(voice, voice.release_type, voice.release_rate);
+        if (voice.envelope <= 0.0) {
+            voice.envelope = 0.0;
+            voice.envelope_state = 0;
+        }
+        break;
+    default:
+        voice.envelope = 0.0;
+        break;
+    }
+}
 
 struct FileHandle {
     std::ifstream stream;
@@ -282,6 +641,20 @@ std::unique_ptr<tow1::MpegPlayer> g_mpeg_player;
 std::unique_ptr<tow1::AtracPlayer> g_atrac_player;
 std::vector<std::uint8_t> g_mpeg_frame;
 bool g_mpeg_video_eof = false;
+bool g_atrac_eof = false;
+// The guest's movie pump tracks how many bytes of the PMF stream it has fed
+// through sceMpegRingbufferPut (s3 = stream size, s2 = bytes fed).  It only
+// finishes once s2 reaches s3 and the ringbuffer has drained, so the HLE has to
+// clamp Put to the real stream size exactly like the guest's read callback.
+std::uint64_t g_mpeg_stream_size = 0u;
+std::uint64_t g_mpeg_bytes_fed = 0u;
+// sceMpegAvcDecodeStop reports how many decoded frames are still pending in the
+// AVC display buffers.  The guest's pump drains them (advancing its ring
+// counter) until the stop call reports zero; always returning zero left the
+// final movie teardown spinning in state 2 forever.
+std::uint32_t g_avc_stop_pending = 0u;
+bool g_avc_drain_frame = false;
+bool g_atrac_drain_frame = false;
 
 std::uint32_t byte_swap32(std::uint32_t value) {
     return ((value & 0x000000FFu) << 24u) |
@@ -300,6 +673,40 @@ MpegState *mpeg_state_for(psprecomp::Runtime &runtime, std::uint32_t address) {
     return nullptr;
 }
 
+// Every AU handed to the guest occupies one packet of the SceMpeg ringbuffer.
+// The guest's movie pump tracks how much of the file it has fed into that
+// ringbuffer and only finishes once the ringbuffer has drained; without this
+// accounting its Put/consume cycle never completes.
+std::uint32_t ringbuffer_used(psprecomp::Runtime &runtime, std::uint32_t mpeg) {
+    MpegState *state = mpeg_state_for(runtime, mpeg);
+    if (state == nullptr || state->ringbuffer == 0u) return 0u;
+    const std::uint32_t ringbuffer = state->ringbuffer;
+    if (!runtime.memory().contains(ringbuffer, 48u)) return 0u;
+    return runtime.memory().load32(ringbuffer + 12u);
+}
+
+void ringbuffer_drain_all(psprecomp::Runtime &runtime, std::uint32_t mpeg) {
+    MpegState *state = mpeg_state_for(runtime, mpeg);
+    if (state == nullptr || state->ringbuffer == 0u) return;
+    const std::uint32_t ringbuffer = state->ringbuffer;
+    if (!runtime.memory().contains(ringbuffer, 48u)) return;
+    const std::uint32_t used = runtime.memory().load32(ringbuffer + 12u);
+    runtime.memory().store32(ringbuffer + 12u, 0u);
+    runtime.memory().store32(ringbuffer + 4u,
+                             runtime.memory().load32(ringbuffer + 4u) + used);
+}
+
+void ringbuffer_consume_au(psprecomp::Runtime &runtime, std::uint32_t mpeg) {
+    MpegState *state = mpeg_state_for(runtime, mpeg);
+    if (state == nullptr || state->ringbuffer == 0u) return;
+    const std::uint32_t ringbuffer = state->ringbuffer;
+    if (!runtime.memory().contains(ringbuffer, 48u)) return;
+    const std::uint32_t used = runtime.memory().load32(ringbuffer + 12u);
+    if (used != 0u) runtime.memory().store32(ringbuffer + 12u, used - 1u);
+    runtime.memory().store32(ringbuffer + 4u,
+                             runtime.memory().load32(ringbuffer + 4u) + 1u);
+}
+
 bool ensure_atrac_player(psprecomp::Runtime &runtime, std::string &error) {
     if (g_atrac_player && g_atrac_player->is_open()) return true;
     std::string path = g_pmf_host_path;
@@ -314,6 +721,7 @@ bool ensure_atrac_player(psprecomp::Runtime &runtime, std::string &error) {
     auto player = std::make_unique<tow1::AtracPlayer>();
     if (!player->open(path, error)) return false;
     g_atrac_player = std::move(player);
+    g_atrac_eof = false;
     if (mpeg_diag())
         std::cerr << "[tow1-mpeg] opened Atrac stream, frames="
                   << g_atrac_player->decoded_frames() << "\n";
@@ -352,35 +760,54 @@ bool write_mpeg_frame(psprecomp::Runtime &runtime, std::uint32_t destination,
         !runtime.memory().contains(destination, static_cast<std::size_t>(required))) {
         return false;
     }
+    // Fast path: write the converted pixels straight into guest memory instead
+    // of one bounds-checked store32/store16 per fragment.  This is the movie
+    // hot path (480x272 every frame).
+    std::uint8_t *const direct = runtime.memory().raw_pointer(
+        destination, static_cast<std::size_t>(required));
     for (int y = 0; y < height; ++y) {
         const std::uint8_t *source = rgba.data() +
             static_cast<std::size_t>(y) * static_cast<std::size_t>(width) * 4u;
         const std::uint32_t row = destination + static_cast<std::uint32_t>(y) *
             frame_width * bytes_per_pixel;
+        std::uint8_t *direct_row = direct != nullptr
+            ? direct + static_cast<std::size_t>(y) * frame_width * bytes_per_pixel
+            : nullptr;
         for (std::uint32_t x = 0; x < copy_width; ++x) {
             const std::uint8_t r = source[x * 4u + 0u];
             const std::uint8_t g = source[x * 4u + 1u];
             const std::uint8_t b = source[x * 4u + 2u];
             if (pixel_mode == 3u) {
-                runtime.memory().store32(row + x * 4u,
+                const std::uint32_t value =
                     static_cast<std::uint32_t>(r) |
                     (static_cast<std::uint32_t>(g) << 8u) |
-                    (static_cast<std::uint32_t>(b) << 16u));
+                    (static_cast<std::uint32_t>(b) << 16u);
+                if (direct_row != nullptr)
+                    std::memcpy(direct_row + x * 4u, &value, sizeof(value));
+                else
+                    runtime.memory().store32(row + x * 4u, value);
             } else if (pixel_mode == 0u) {
-                runtime.memory().store16(row + x * 2u,
-                    static_cast<std::uint16_t>(((r >> 3u) << 11u) |
-                                               ((g >> 2u) << 5u) |
-                                               (b >> 3u)));
+                const std::uint16_t value = static_cast<std::uint16_t>(
+                    ((r >> 3u) << 11u) | ((g >> 2u) << 5u) | (b >> 3u));
+                if (direct_row != nullptr)
+                    std::memcpy(direct_row + x * 2u, &value, sizeof(value));
+                else
+                    runtime.memory().store16(row + x * 2u, value);
             } else if (pixel_mode == 1u) {
-                runtime.memory().store16(row + x * 2u,
-                    static_cast<std::uint16_t>(((b >> 3u) << 11u) |
-                                               ((g >> 3u) << 6u) |
-                                               ((r >> 3u) << 1u) | 1u));
+                const std::uint16_t value = static_cast<std::uint16_t>(
+                    ((b >> 3u) << 11u) | ((g >> 3u) << 6u) |
+                    ((r >> 3u) << 1u) | 1u);
+                if (direct_row != nullptr)
+                    std::memcpy(direct_row + x * 2u, &value, sizeof(value));
+                else
+                    runtime.memory().store16(row + x * 2u, value);
             } else if (pixel_mode == 2u) {
-                runtime.memory().store16(row + x * 2u,
-                    static_cast<std::uint16_t>(((b >> 4u) << 12u) |
-                                               ((g >> 4u) << 8u) |
-                                               ((r >> 4u) << 4u)));
+                const std::uint16_t value = static_cast<std::uint16_t>(
+                    ((b >> 4u) << 12u) | ((g >> 4u) << 8u) | ((r >> 4u) << 4u));
+                if (direct_row != nullptr)
+                    std::memcpy(direct_row + x * 2u, &value, sizeof(value));
+                else
+                    runtime.memory().store16(row + x * 2u, value);
             } else {
                 return false;
             }
@@ -1380,7 +1807,7 @@ void sleep_thread(psprecomp::Runtime &runtime, psprecomp::AllegrexContext &ctx) 
     }
 }
 
-void wakeup_thread(psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
+void wakeup_thread(psprecomp::Runtime &runtime, psprecomp::AllegrexContext &ctx) {
     std::int32_t uid = static_cast<std::int32_t>(ctx.gpr[4]);
     if (uid == 0) uid = g_scheduler.current_uid;
     const auto thread = g_scheduler.threads.find(uid);
@@ -1391,6 +1818,19 @@ void wakeup_thread(psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
     if (thread->second.state != ThreadState::Sleeping) {
         ctx.set_gpr(2, 0x800201A2u);
         return;
+    }
+    // The libfont PRX is an encrypted ~SCE module, so its entry cannot be
+    // AOT-executed.  Complete its module request from the dispatcher wake, but
+    // only after the title task has run (title.pmf open / MpegPlayer present).
+    // Completing it earlier releases user_main into the frame manager and
+    // skips the title.arc/title.pmf load entirely.
+    if (thread->second.name == "ModuleDispatcher" && g_mpeg_player != nullptr) {
+        const std::uint32_t object = ctx.gpr[16];
+        if (object != 0u && runtime.memory().contains(object + 8u, 8u) &&
+            runtime.memory().load32(object + 8u) == static_cast<std::uint32_t>(uid) &&
+            runtime.memory().load32(object + 12u) == 2u) {
+            runtime.memory().store32(object + 12u, 1u);
+        }
     }
     psprecomp::AllegrexContext context = thread->second.context;
     context.set_gpr(2, 0u);
@@ -1461,7 +1901,11 @@ std::int32_t open_host_file(psprecomp::Runtime &runtime, const std::string &psp_
     handle.position = 0;
     handle.psp_path = psp_path;
     handle.writable = (flags & 3u) != 1u; // O_WRONLY or O_RDWR
-    if (host_path.extension() == ".pmf") g_pmf_host_path = host_path.string();
+    if (host_path.extension() == ".pmf") {
+        g_pmf_host_path = host_path.string();
+        g_mpeg_stream_size = 0u;
+        g_mpeg_bytes_fed = 0u;
+    }
 
     const std::int32_t fd = g_next_fd++;
     g_files.emplace(fd, std::move(handle));
@@ -1809,7 +2253,13 @@ void start_module(psprecomp::Runtime &runtime, psprecomp::AllegrexContext &ctx) 
     const std::int32_t uid = static_cast<std::int32_t>(ctx.gpr[4]);
     const std::uint32_t status_pointer = ctx.gpr[7];
     if (status_pointer != 0u && runtime.memory().contains(status_pointer, 4u)) {
-        runtime.memory().store32(status_pointer, 0u);
+        // The libfont PRX is an encrypted ~SCE module: its entry point cannot be
+        // AOT-executed, so the module manager would otherwise wait forever for
+        // the entry to finish.  Report a completed module start here, in the
+        // game's own sceKernelStartModule path, rather than faking it from the
+        // dispatcher wake.  This keeps the title scene/font start sequence in
+        // order instead of releasing user_main before the title load task runs.
+        runtime.memory().store32(status_pointer, 1u);
     }
     if (module_diag()) {
         std::cerr << "[tow1][module] start uid=" << uid << "\n";
@@ -1838,100 +2288,6 @@ constexpr std::uint32_t kFontLibHandle = 0x08801000u;
 constexpr std::uint32_t kFontHandle = 0x08801100u;
 
 int g_font_pixel_height = 16;
-
-struct HostGlyph {
-    int width = 0;
-    int height = 0;
-    int left = 0;
-    int top = 0;
-    int advance = 0;
-    std::vector<std::uint8_t> pixels;
-};
-
-#if defined(_WIN32)
-struct HostFontState {
-    HDC dc = nullptr;
-    HFONT font = nullptr;
-    int height = 0;
-};
-
-HostFontState g_host_font;
-
-void ensure_host_font(int pixel_height) {
-    if (g_host_font.dc == nullptr) {
-        g_host_font.dc = CreateCompatibleDC(nullptr);
-    }
-    if (g_host_font.font != nullptr && g_host_font.height == pixel_height) return;
-    if (g_host_font.font != nullptr) {
-        DeleteObject(g_host_font.font);
-        g_host_font.font = nullptr;
-    }
-    LOGFONTW lf{};
-    lf.lfHeight = -pixel_height;
-    lf.lfWeight = FW_NORMAL;
-    lf.lfCharSet = DEFAULT_CHARSET;
-    lf.lfQuality = ANTIALIASED_QUALITY;
-    lf.lfPitchAndFamily = DEFAULT_PITCH | FF_DONTCARE;
-    wcscpy_s(lf.lfFaceName, L"Segoe UI");
-    g_host_font.font = CreateFontIndirectW(&lf);
-    if (g_host_font.font == nullptr) {
-        wcscpy_s(lf.lfFaceName, L"Arial");
-        g_host_font.font = CreateFontIndirectW(&lf);
-    }
-    g_host_font.height = pixel_height;
-    SelectObject(g_host_font.dc, g_host_font.font);
-}
-
-bool rasterize_host_glyph(unsigned int code, int pixel_height, HostGlyph &glyph) {
-    ensure_host_font(pixel_height);
-    if (g_host_font.dc == nullptr || g_host_font.font == nullptr) return false;
-    MAT2 mat{};
-    mat.eM11.value = 1;
-    mat.eM22.value = 1;
-    GLYPHMETRICS metrics{};
-    if (code > 0xFFFFu) code = '?';
-    DWORD size = GetGlyphOutlineW(g_host_font.dc, static_cast<UINT>(code),
-                                  GGO_BITMAP, &metrics, 0, nullptr, &mat);
-    if (size == GDI_ERROR) {
-        code = '?';
-        size = GetGlyphOutlineW(g_host_font.dc, static_cast<UINT>(code),
-                                GGO_BITMAP, &metrics, 0, nullptr, &mat);
-        if (size == GDI_ERROR) return false;
-    }
-    std::vector<std::uint8_t> raw(size);
-    if (size != 0u &&
-        GetGlyphOutlineW(g_host_font.dc, static_cast<UINT>(code), GGO_BITMAP,
-                         &metrics, size, raw.data(), &mat) == GDI_ERROR) {
-        return false;
-    }
-    glyph.width = static_cast<int>(metrics.gmBlackBoxX);
-    glyph.height = static_cast<int>(metrics.gmBlackBoxY);
-    glyph.left = metrics.gmptGlyphOrigin.x;
-    glyph.top = metrics.gmptGlyphOrigin.y;
-    glyph.advance = metrics.gmCellIncX;
-    if (glyph.advance <= 0) glyph.advance = pixel_height / 2;
-    if (glyph.width <= 0 || glyph.height <= 0) {
-        glyph.width = glyph.height = 0;
-        return true;
-    }
-    const int stride = static_cast<int>(((glyph.width + 31) / 32) * 4);
-    glyph.pixels.assign(static_cast<std::size_t>(glyph.width * glyph.height), 0u);
-    for (int y = 0; y < glyph.height; ++y) {
-        for (int x = 0; x < glyph.width; ++x) {
-            const std::uint8_t byte = raw[static_cast<std::size_t>(y * stride + x / 8)];
-            const bool set = ((byte >> (7 - (x & 7))) & 1u) != 0u;
-            glyph.pixels[static_cast<std::size_t>(y * glyph.width + x)] =
-                set ? 0xFFu : 0x00u;
-        }
-    }
-    return true;
-}
-#else
-bool rasterize_host_glyph(unsigned int, int, HostGlyph &glyph) {
-    glyph.width = glyph.height = 0;
-    return false;
-}
-#endif
 
 float load_float(psprecomp::GuestMemory &memory, std::uint32_t address) {
     const std::uint32_t bits = memory.load32(address);
@@ -3108,7 +3464,84 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
             ctx.set_gpr(2, 0u);
         });
 
-    // Silent audio layer: channel bookkeeping only, no host output yet.
+    // Host audio output.  sceAudio channels each own a mixer port, so several
+    // channels are summed instead of replacing one another.
+    auto enqueue_audio = [](psprecomp::Runtime &rt, std::uint32_t channel,
+                            std::uint32_t left_vol, std::uint32_t right_vol,
+                            std::uint32_t buffer) {
+        if (channel >= 8u) return;
+        const std::uint32_t frames = g_audio_channel_samples[channel];
+        if (frames == 0u || buffer == 0u) return;
+        const bool stereo = g_audio_channel_format[channel] == 0u;
+        const std::size_t bytes =
+            static_cast<std::size_t>(frames) * (stereo ? 4u : 2u);
+        if (!rt.memory().contains(buffer, bytes)) return;
+        for (const std::uint32_t recent : g_sas_output_history) {
+            if (recent != 0u && recent == buffer) {
+                // The guest is submitting a buffer that __sceSasCore just
+                // mixed; let this sceAudio call be the single playback path.
+                g_sas_guest_outputs = true;
+                break;
+            }
+        }
+        const auto *pcm = reinterpret_cast<const std::int16_t *>(
+            rt.memory().raw_pointer(buffer, bytes));
+        if (pcm == nullptr) return;
+        const float gain_l =
+            static_cast<float>(std::min<std::uint32_t>(left_vol, 0x8000u)) /
+            32768.0f;
+        const float gain_r =
+            static_cast<float>(std::min<std::uint32_t>(right_vol, 0x8000u)) /
+            32768.0f;
+        const float channel_l =
+            static_cast<float>(g_audio_channel_volume_l[channel]) / 32768.0f;
+        const float channel_r =
+            static_cast<float>(g_audio_channel_volume_r[channel]) / 32768.0f;
+        static const bool audio_diag =
+            std::getenv("PSPRECOMP_TOW1_AUDIO_DIAG") != nullptr;
+        if (audio_diag) {
+            static std::uint64_t probe = 0;
+            if (probe++ < 24u) {
+                std::cerr << "[tow1-audio] probe channel=" << channel
+                          << " frames=" << frames
+                          << " stereo=" << (stereo ? 1 : 0)
+                          << " buffer=0x" << std::hex << buffer
+                          << " sas_last=0x" << g_sas_last_output << std::dec
+                          << " same=" << (buffer == g_sas_last_output ? 1 : 0)
+                          << "\n";
+            }
+        }
+        if (!audio_disabled())
+            tow1::audio::submit(static_cast<int>(channel), pcm, frames, stereo,
+                                gain_l * channel_l, gain_r * channel_r);
+    };
+    auto audio_output_blocking = [enqueue_audio](
+        psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
+        ensure_audio_started();
+        const std::uint32_t channel = ctx.gpr[4];
+        const std::uint32_t volume = ctx.gpr[5];
+        const std::uint32_t buffer = ctx.gpr[6];
+        enqueue_audio(rt, channel, volume, volume, buffer);
+        const std::uint32_t frames =
+            channel < 8u ? g_audio_channel_samples[channel] : 0u;
+        delay_current_thread(rt, ctx, audio_pacing_us(
+            static_cast<int>(std::min<std::uint32_t>(channel, 31u)), frames,
+            200u));
+    };
+    auto audio_output_panned_blocking = [enqueue_audio](
+        psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
+        ensure_audio_started();
+        const std::uint32_t channel = ctx.gpr[4];
+        const std::uint32_t left = ctx.gpr[5];
+        const std::uint32_t right = ctx.gpr[6];
+        const std::uint32_t buffer = ctx.gpr[7];
+        enqueue_audio(rt, channel, left, right, buffer);
+        const std::uint32_t frames =
+            channel < 8u ? g_audio_channel_samples[channel] : 0u;
+        delay_current_thread(rt, ctx, audio_pacing_us(
+            static_cast<int>(std::min<std::uint32_t>(channel, 31u)), frames,
+            200u));
+    };
     runtime.register_hle("sceAudio", 0x5EC81C55u, // sceAudioChReserve
         [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
             const std::int32_t requested = static_cast<std::int32_t>(ctx.gpr[4]);
@@ -3127,8 +3560,13 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
                 ctx.set_gpr(2, 0x80260001u);
                 return;
             }
+            ensure_audio_started();
             g_audio_channel_reserved[static_cast<std::size_t>(channel)] = true;
             g_audio_channel_samples[static_cast<std::size_t>(channel)] = ctx.gpr[5];
+            g_audio_channel_format[static_cast<std::size_t>(channel)] =
+                ctx.gpr[6];
+            g_audio_channel_volume_l[static_cast<std::size_t>(channel)] = 0x8000u;
+            g_audio_channel_volume_r[static_cast<std::size_t>(channel)] = 0x8000u;
             ctx.set_gpr(2, static_cast<std::uint32_t>(channel));
         });
     runtime.register_hle("sceAudio", 0x6FC46853u, // sceAudioChRelease
@@ -3137,84 +3575,278 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
             if (channel < 8u) {
                 g_audio_channel_reserved[channel] = false;
                 g_audio_channel_samples[channel] = 0u;
+                g_audio_channel_format[channel] = 0u;
+                g_audio_channel_volume_l[channel] = 0x8000u;
+                g_audio_channel_volume_r[channel] = 0x8000u;
             }
             ctx.set_gpr(2, 0u);
         });
-    auto audio_block = [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
-        const std::uint32_t channel = ctx.gpr[4];
-        const std::uint32_t samples =
-            channel < 8u ? g_audio_channel_samples[channel] : 0u;
-        const std::uint32_t rate =
-            g_sas.sample_rate > 0 ? static_cast<std::uint32_t>(g_sas.sample_rate)
-                                  : 44100u;
-        const std::uint32_t microseconds =
-            samples != 0u ? (samples * 1000000u) / rate : 16683u;
-
-        auto current = g_scheduler.threads.find(g_scheduler.current_uid);
-        if (current == g_scheduler.threads.end()) {
+    runtime.register_hle("sceAudio", 0x136CAF51u, audio_output_blocking); // OutputBlocking
+    runtime.register_hle("sceAudio", 0x13F592BCu,
+                         audio_output_panned_blocking); // OutputPannedBlocking
+    runtime.register_hle("sceAudio", 0x8C1009B2u, // Output (non-blocking)
+        [enqueue_audio](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
+            ensure_audio_started();
+            enqueue_audio(rt, ctx.gpr[4], ctx.gpr[5], ctx.gpr[5], ctx.gpr[6]);
             ctx.set_gpr(2, 0u);
-            return;
-        }
-        current->second.state = ThreadState::Delayed;
-        current->second.delay_until_us = g_scheduler.now_us + microseconds;
-        current->second.delay_sequence = g_scheduler.next_sequence++;
-        psprecomp::AllegrexContext suspended = ctx;
-        suspended.set_gpr(2, 0u);
-        suspended.pc = ctx.gpr[31];
-        current->second.context = suspended;
-        if (!activate_next_thread(ctx, "audio-block")) {
-            g_scheduler.now_us = current->second.delay_until_us;
-            current->second.state = ThreadState::Running;
-            ctx.set_gpr(2, 0u);
-        }
-    };
-    runtime.register_hle("sceAudio", 0x136CAF51u, audio_block); // OutputBlocking
-    runtime.register_hle("sceAudio", 0x13F592BCu, audio_block); // OutputPannedBlocking
+        });
     runtime.register_hle("sceAudio", 0xE2D56B2Du, // OutputPanned (non-blocking)
-        [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) { ctx.set_gpr(2, 0u); });
-    for (const std::uint32_t nid : {0x95FD0C2Du, 0xB7E1D8E7u, 0xCB2E439Eu,
-                                    0xB011922Fu}) {
-        runtime.register_hle("sceAudio", nid, // config / volume / length queries
-            [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
-                ctx.set_gpr(2, 0u);
-            });
-    }
+        [enqueue_audio](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
+            ensure_audio_started();
+            enqueue_audio(rt, ctx.gpr[4], ctx.gpr[5], ctx.gpr[6], ctx.gpr[7]);
+            ctx.set_gpr(2, 0u);
+        });
+    runtime.register_hle("sceAudio", 0x95FD0C2Du, // sceAudioChangeChannelConfig
+        [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
+            const std::uint32_t channel = ctx.gpr[4];
+            if (channel < 8u)
+                g_audio_channel_format[channel] = ctx.gpr[5];
+            ctx.set_gpr(2, 0u);
+        });
+    runtime.register_hle("sceAudio", 0xCB2E439Eu, // sceAudioSetChannelDataLen
+        [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
+            const std::uint32_t channel = ctx.gpr[4];
+            if (channel < 8u) g_audio_channel_samples[channel] = ctx.gpr[5];
+            ctx.set_gpr(2, 0u);
+        });
+    runtime.register_hle("sceAudio", 0xB7E1D8E7u, // sceAudioChangeChannelVolume
+        [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
+            const std::uint32_t channel = ctx.gpr[4];
+            if (channel < 8u) {
+                g_audio_channel_volume_l[channel] =
+                    std::min<std::uint32_t>(ctx.gpr[5], 0x8000u);
+                g_audio_channel_volume_r[channel] =
+                    std::min<std::uint32_t>(ctx.gpr[6], 0x8000u);
+            }
+            ctx.set_gpr(2, 0u);
+        });
+    runtime.register_hle("sceAudio", 0xB011922Fu, // sceAudioGetChannelRestLength
+        [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
+            ctx.set_gpr(2, 0u);
+        });
+    runtime.register_hle("sceAudio", 0xA2BEAA6Cu, // sceAudioSetFrequency
+        [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
+            const std::uint32_t rate = ctx.gpr[4];
+            if (rate >= 8000u && rate <= 192000u) g_audio_rate = rate;
+            ctx.set_gpr(2, 0u);
+        });
+    runtime.register_hle("sceAudio", 0x91EF91BDu, // sceAudioGetFrequency
+        [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
+            ctx.set_gpr(2, g_audio_rate);
+        });
 
-    // Silent sceSasCore. The core object and its grain/output mode are tracked
-    // so the guest's output buffer is the right size; samples are zeroed.
+    // Real sceSasCore mixer: VAG (PS-ADPCM) voices with pitch, volume, loop
+    // and a simple ADSR envelope.  Each grain is also enqueued to the host
+    // output so SFX/voice are audible.
     runtime.register_hle("sceSasCore", 0x42778A9Fu, // __sceSasInit
         [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
+            ensure_audio_started();
             g_sas.core = ctx.gpr[4];
             g_sas.grain = static_cast<std::int32_t>(ctx.gpr[5]);
             g_sas.max_voices = static_cast<std::int32_t>(ctx.gpr[6]);
             g_sas.output_mode = static_cast<std::int32_t>(ctx.gpr[7]);
             g_sas.sample_rate = static_cast<std::int32_t>(ctx.gpr[8]);
+            if (std::getenv("PSPRECOMP_TOW1_SAS_DIAG") != nullptr) {
+                std::cerr << "[tow1-sas] init grain=" << g_sas.grain
+                          << " max_voices=" << g_sas.max_voices
+                          << " mode=" << g_sas.output_mode
+                          << " rate=" << g_sas.sample_rate << "\n";
+            }
+            for (SasVoice &voice : g_sas.voices) voice = SasVoice{};
+            g_sas.voice_mask = 0u;
+            g_sas.end_mask = 0u;
+            g_sas.pause_mask = 0u;
+            g_sas_guest_outputs = false;
+            g_sas_last_output = 0u;
+            g_sas_output_history.fill(0u);
+            g_sas_output_history_index = 0u;
             ctx.set_gpr(2, 0u);
         });
-    auto sas_output = [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
-        const std::uint32_t output = ctx.gpr[5];
-        if (output != 0u && g_sas.grain > 0) {
-            const std::size_t bytes = static_cast<std::size_t>(g_sas.grain) *
-                (g_sas.output_mode == 0 ? 2u : 4u);
-            if (rt.memory().contains(output, bytes)) rt.memory().zero(output, bytes);
+    auto sas_render = [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx,
+                         bool with_mix) {
+        ensure_audio_started();
+        int grain = g_sas.grain > 0 ? g_sas.grain : 256;
+        if (grain > 2048) grain = 2048;
+        const std::size_t frames = static_cast<std::size_t>(grain);
+        const bool stereo_output = g_sas.output_mode == 0;
+        static const bool sas_diag =
+            std::getenv("PSPRECOMP_TOW1_SAS_DIAG") != nullptr;
+        if (sas_diag && g_sas.voice_mask != 0u) {
+            static std::uint64_t render_log = 0;
+            if (render_log++ < 12u) {
+                std::cerr << "[tow1-sas] core mix=" << (with_mix ? 1 : 0)
+                          << " out=0x" << std::hex << ctx.gpr[5] << std::dec
+                          << " grain=" << frames << " keyed=0x" << std::hex
+                          << g_sas.voice_mask << std::dec;
+                for (std::size_t i = 0; i < g_sas.voices.size(); ++i) {
+                    const SasVoice &voice = g_sas.voices[i];
+                    if (!voice.keyed) continue;
+                    std::cerr << " v" << i << "[pitch=0x" << std::hex
+                              << voice.pitch << std::dec << " vol="
+                              << voice.volume_l << "/" << voice.volume_r
+                              << " env=" << static_cast<long long>(voice.envelope)
+                              << " state=" << voice.envelope_state << " pos="
+                              << static_cast<long long>(voice.position) << "/"
+                              << voice.samples.size() << " loop="
+                              << voice.loop_start << "-" << voice.loop_end << "]";
+                }
+                std::cerr << "\n";
+            }
         }
-        // Model the core's grain duration so this call blocks/yields instead of
-        // letting the sound manager spin and starve the file/title threads.
-        const std::uint32_t rate =
-            g_sas.sample_rate > 0u ? static_cast<std::uint32_t>(g_sas.sample_rate) : 44100u;
-        const std::uint32_t samples =
-            g_sas.grain > 0 ? static_cast<std::uint32_t>(g_sas.grain) : 1024u;
-        const std::uint32_t microseconds = std::max<std::uint32_t>(
-            100u, (samples * 1000000u) / rate);
-        // A silent grain is one completed voice pass.  Publish the voice mask
-        // so callers waiting in __sceSasGetEndFlag make progress.
-        g_sas.end_mask = g_sas.voice_mask;
-        g_sas.voice_mask = 0u;
-        delay_current_thread(rt, ctx, microseconds);
+
+        static thread_local std::vector<float> mix;
+        mix.assign(frames * 2u, 0.0f);
+
+        for (std::size_t voice_index = 0; voice_index < g_sas.voices.size();
+             ++voice_index) {
+            SasVoice &voice = g_sas.voices[voice_index];
+            if (!voice.keyed || voice.paused) continue;
+            const bool have_samples = !voice.samples.empty();
+            if (!have_samples && !voice.noise) continue;
+            const std::size_t total = voice.samples.size();
+            const double step =
+                static_cast<double>(std::clamp(voice.pitch, 1, 0x4000)) / 4096.0;
+            const double gain_l = static_cast<double>(voice.volume_l) /
+                                  static_cast<double>(kSasVolumeMax);
+            const double gain_r = static_cast<double>(voice.volume_r) /
+                                  static_cast<double>(kSasVolumeMax);
+            for (std::size_t frame = 0; frame < frames; ++frame) {
+                if (voice.warmup > 0) {
+                    --voice.warmup;
+                    sas_advance_envelope(voice);
+                    if (voice.envelope_state == 0) {
+                        sas_finish_voice(voice_index);
+                        break;
+                    }
+                    continue;
+                }
+                const std::size_t boundary = voice.loop ? voice.loop_end : total;
+                double sample = 0.0;
+                if (!voice.noise && have_samples) {
+                    if (voice.position >= static_cast<double>(boundary)) {
+                        if (voice.loop) {
+                            const double region =
+                                static_cast<double>(voice.loop_end) -
+                                static_cast<double>(voice.loop_start);
+                            if (region <= 0.0) {
+                                sas_finish_voice(voice_index);
+                                break;
+                            }
+                            voice.position = static_cast<double>(voice.loop_start) +
+                                std::fmod(voice.position -
+                                              static_cast<double>(voice.loop_end),
+                                          region);
+                        } else {
+                            sas_finish_voice(voice_index);
+                            break;
+                        }
+                    }
+                    const std::size_t index = std::min<std::size_t>(
+                        static_cast<std::size_t>(voice.position), total - 1u);
+                    const double fraction =
+                        voice.position - static_cast<double>(index);
+                    std::size_t next = index + 1u;
+                    if (voice.loop && next >= voice.loop_end)
+                        next = voice.loop_start;
+                    if (next >= total) next = total - 1u;
+                    sample = static_cast<double>(voice.samples[index]) +
+                        (static_cast<double>(voice.samples[next]) -
+                         static_cast<double>(voice.samples[index])) * fraction;
+                }
+                if (voice.noise) {
+                    const int period =
+                        voice.noise_clock > 0 ? std::max(1, 64 - voice.noise_clock) : 1;
+                    if (frame % static_cast<std::size_t>(period) == 0u) {
+                        const std::uint32_t bit = voice.lfsr & 1u;
+                        voice.lfsr >>= 1u;
+                        if (bit != 0u) voice.lfsr ^= 0x80200003u;
+                    }
+                    sample = static_cast<double>(voice.lfsr & 0xFFFFu) - 32768.0;
+                }
+                const double envelope =
+                    voice.envelope / static_cast<double>(kSasEnvelopeMax);
+                mix[frame * 2u] += static_cast<float>(sample * gain_l * envelope);
+                mix[frame * 2u + 1u] +=
+                    static_cast<float>(sample * gain_r * envelope);
+                if (!voice.noise && have_samples) voice.position += step;
+                sas_advance_envelope(voice);
+                if (voice.envelope_state == 0) {
+                    sas_finish_voice(voice_index);
+                    break;
+                }
+            }
+        }
+
+        const float global_l = with_mix
+            ? static_cast<float>(std::min<std::uint32_t>(ctx.gpr[6], 0x1000u)) /
+                  4096.0f
+            : 1.0f;
+        const float global_r = with_mix
+            ? static_cast<float>(std::min<std::uint32_t>(ctx.gpr[7], 0x1000u)) /
+                  4096.0f
+            : 1.0f;
+        static thread_local std::vector<std::int16_t> pcm;
+        pcm.resize(frames * 2u);
+        for (std::size_t i = 0; i < frames * 2u; ++i) {
+            float value = mix[i] * (i % 2u == 0u ? global_l : global_r);
+            value = std::clamp(value, -32768.0f, 32767.0f);
+            pcm[i] = static_cast<std::int16_t>(value);
+        }
+
+        const std::uint32_t output = ctx.gpr[5];
+        g_sas_last_output = output;
+        if (output != 0u) {
+            g_sas_output_history[g_sas_output_history_index] = output;
+            g_sas_output_history_index =
+                (g_sas_output_history_index + 1u) % g_sas_output_history.size();
+        }
+        const std::size_t bytes = frames * (stereo_output ? 4u : 8u);
+        if (output != 0u && rt.memory().contains(output, bytes)) {
+            auto *destination = reinterpret_cast<std::int16_t *>(
+                rt.memory().raw_pointer(output, bytes));
+            if (destination != nullptr) {
+                if (stereo_output) {
+                    if (with_mix) {
+                        for (std::size_t i = 0; i < frames * 2u; ++i) {
+                            const std::int32_t sum = destination[i] + pcm[i];
+                            destination[i] = static_cast<std::int16_t>(
+                                std::clamp<std::int32_t>(sum, -32768, 32767));
+                        }
+                    } else {
+                        std::memcpy(destination, pcm.data(), bytes);
+                    }
+                } else {
+                    for (std::size_t i = 0; i < frames; ++i) {
+                        destination[i] = pcm[i * 2u];
+                        destination[frames + i] = pcm[i * 2u + 1u];
+                        if (!with_mix) {
+                            destination[frames * 2u + i] = 0;
+                            destination[frames * 3u + i] = 0;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (!g_sas_guest_outputs)
+            if (!audio_disabled())
+                tow1::audio::submit(8, pcm.data(), frames, true, 1.0f, 1.0f);
+
+        // Model the grain duration so the sound thread yields instead of
+        // spinning and starving the file/title threads.  The queue-aware
+        // variant slows the guest when it has already outrun the device.
+        delay_current_thread(rt, ctx, audio_pacing_us(
+            8, static_cast<std::uint32_t>(frames), 80u));
         ctx.set_gpr(2, 0u);
     };
-    runtime.register_hle("sceSasCore", 0xA3589D81u, sas_output); // __sceSasCore
-    runtime.register_hle("sceSasCore", 0x50A14DFCu, sas_output); // __sceSasCoreWithMix
+    runtime.register_hle("sceSasCore", 0xA3589D81u, // __sceSasCore
+        [sas_render](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
+            sas_render(rt, ctx, false);
+        });
+    runtime.register_hle("sceSasCore", 0x50A14DFCu, // __sceSasCoreWithMix
+        [sas_render](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
+            sas_render(rt, ctx, true);
+        });
     runtime.register_hle("sceSasCore", 0xBD11B7C2u, // __sceSasGetGrain
         [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
             ctx.set_gpr(2, static_cast<std::uint32_t>(g_sas.grain));
@@ -3238,78 +3870,328 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
             ctx.set_gpr(2, g_sas.end_mask);
         });
     runtime.register_hle("sceSasCore", 0x2C8E6AB3u, // __sceSasGetPauseFlag
-        [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) { ctx.set_gpr(2, 0u); });
+        [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
+            ctx.set_gpr(2, g_sas.pause_mask);
+        });
     runtime.register_hle("sceSasCore", 0x74AE582Au, // __sceSasGetEnvelopeHeight
-        [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) { ctx.set_gpr(2, 0u); });
-    runtime.register_hle("sceSasCore", 0x76F01ACAu, // __sceSasSetKeyOn
         [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
             const std::uint32_t voice = ctx.gpr[5] & 31u;
-            g_sas.voice_mask |= 1u << voice;
-            g_sas.end_mask &= ~(1u << voice);
+            const double height = g_sas.voices[voice].envelope;
+            ctx.set_gpr(2, static_cast<std::uint32_t>(
+                std::clamp(height, 0.0, static_cast<double>(kSasEnvelopeMax))));
+        });
+    runtime.register_hle("sceSasCore", 0x76F01ACAu, // __sceSasSetKeyOn
+        [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
+            if (std::getenv("PSPRECOMP_TOW1_SAS_DIAG") != nullptr) {
+                static std::uint64_t log = 0;
+                if (log++ < 64u)
+                    std::cerr << "[tow1-sas] key-on voice=" << (ctx.gpr[5] & 31u)
+                              << "\n";
+            }
+            sas_start_voice(ctx.gpr[5] & 31u);
             ctx.set_gpr(2, 0u);
         });
     runtime.register_hle("sceSasCore", 0xA0CF2FA4u, // __sceSasSetKeyOff
         [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
-            const std::uint32_t voice = ctx.gpr[5] & 31u;
-            g_sas.voice_mask &= ~(1u << voice);
+            if (std::getenv("PSPRECOMP_TOW1_SAS_DIAG") != nullptr) {
+                static std::uint64_t log = 0;
+                if (log++ < 64u)
+                    std::cerr << "[tow1-sas] key-off voice=" << (ctx.gpr[5] & 31u)
+                              << "\n";
+            }
+            sas_key_off_voice(ctx.gpr[5] & 31u);
             ctx.set_gpr(2, 0u);
         });
-    for (const std::uint32_t nid : {0x019B25EBu, 0x267A6DD2u, 0x33D4AB37u,
-                                    0x440CA7D8u, 0x5F9529F6u,
-                                    0x787D04D5u, 0x99944089u, 0x9EC3676Au,
-                                    0xAD84D37Fu, 0xB7660A23u,
-                                    0xCBCD4F79u, 0xD5A229C9u, 0xF983B186u}) {
-        runtime.register_hle("sceSasCore", nid, // voice/ADSR/volume/pause setters
+    runtime.register_hle("sceSasCore", 0x99944089u, // __sceSasSetVoice
+        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
+            const std::uint32_t voice_index = ctx.gpr[5] & 31u;
+            const std::uint32_t address = ctx.gpr[6];
+            const std::uint32_t size = ctx.gpr[7];
+            SasVoice &voice = g_sas.voices[voice_index];
+            voice.vag_addr = address;
+            voice.vag_size = size;
+            voice.loop = ctx.gpr[8] != 0u;
+            const bool ok = decode_vag_sample(rt.memory(), address, size, voice);
+            static std::uint64_t voice_log = 0;
+            if (std::getenv("PSPRECOMP_TOW1_SAS_DIAG") != nullptr &&
+                voice_log++ < 64u) {
+                std::cerr << "[tow1-sas] set-voice index=" << voice_index
+                          << " addr=0x" << std::hex << address << std::dec
+                          << " size=" << size << " loop=" << voice.loop
+                          << " samples=" << voice.samples.size()
+                          << " loop=[" << voice.loop_start << ","
+                          << voice.loop_end << ") ok=" << ok << "\n";
+            }
+            ctx.set_gpr(2, ok ? 0u : 0x80420014u);
+        });
+    runtime.register_hle("sceSasCore", 0xAD84D37Fu, // __sceSasSetPitch
+        [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
+            const std::uint32_t voice = ctx.gpr[5] & 31u;
+            const int pitch = static_cast<int>(ctx.gpr[6]);
+            g_sas.voices[voice].pitch = std::clamp(pitch, 1, 0x4000);
+            if (std::getenv("PSPRECOMP_TOW1_SAS_DIAG") != nullptr) {
+                static std::uint64_t log = 0;
+                if (log++ < 64u)
+                    std::cerr << "[tow1-sas] pitch voice=" << voice
+                              << " value=0x" << std::hex << ctx.gpr[6] << std::dec
+                              << "\n";
+            }
+            ctx.set_gpr(2, 0u);
+        });
+    runtime.register_hle("sceSasCore", 0x440CA7D8u, // __sceSasSetVolume
+        [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
+            const std::uint32_t voice = ctx.gpr[5] & 31u;
+            g_sas.voices[voice].volume_l = static_cast<int>(
+                std::min<std::uint32_t>(ctx.gpr[6], kSasVolumeMax));
+            g_sas.voices[voice].volume_r = static_cast<int>(
+                std::min<std::uint32_t>(ctx.gpr[7], kSasVolumeMax));
+            if (std::getenv("PSPRECOMP_TOW1_SAS_DIAG") != nullptr) {
+                static std::uint64_t log = 0;
+                if (log++ < 64u)
+                    std::cerr << "[tow1-sas] volume voice=" << voice
+                              << " l=" << ctx.gpr[6] << " r=" << ctx.gpr[7]
+                              << "\n";
+            }
+            ctx.set_gpr(2, 0u);
+        });
+    runtime.register_hle("sceSasCore", 0x9EC3676Au, // __sceSasSetADSRmode
+        [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
+            const std::uint32_t voice = ctx.gpr[5] & 31u;
+            const std::uint32_t mask = ctx.gpr[6];
+            SasVoice &target = g_sas.voices[voice];
+            if ((mask & 0x01u) != 0u) target.attack_type = ctx.gpr[7];
+            if ((mask & 0x02u) != 0u) target.decay_type = ctx.gpr[8];
+            if ((mask & 0x04u) != 0u) target.sustain_type = ctx.gpr[9];
+            if ((mask & 0x08u) != 0u) target.release_type = ctx.gpr[10];
+            target.configured = true;
+            ctx.set_gpr(2, 0u);
+        });
+    runtime.register_hle("sceSasCore", 0x019B25EBu, // __sceSasSetADSR
+        [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
+            const std::uint32_t voice = ctx.gpr[5] & 31u;
+            const std::uint32_t mask = ctx.gpr[6];
+            SasVoice &target = g_sas.voices[voice];
+            if ((mask & 0x01u) != 0u)
+                target.attack_rate = ctx.gpr[7] & 0x7FFFFFFFu;
+            if ((mask & 0x02u) != 0u)
+                target.decay_rate = ctx.gpr[8] & 0x7FFFFFFFu;
+            if ((mask & 0x04u) != 0u)
+                target.sustain_rate = ctx.gpr[9] & 0x7FFFFFFFu;
+            if ((mask & 0x08u) != 0u)
+                target.release_rate = ctx.gpr[10] & 0x7FFFFFFFu;
+            target.configured = true;
+            if (std::getenv("PSPRECOMP_TOW1_SAS_DIAG") != nullptr) {
+                static std::uint64_t log = 0;
+                if (log++ < 40u)
+                    std::cerr << "[tow1-sas] adsr voice=" << voice
+                              << " mask=" << mask << " rates=" << ctx.gpr[7]
+                              << "," << ctx.gpr[8] << "," << ctx.gpr[9]
+                              << "," << ctx.gpr[10] << "\n";
+            }
+            ctx.set_gpr(2, 0u);
+        });
+    runtime.register_hle("sceSasCore", 0xCBCD4F79u, // __sceSasSetSimpleADSR
+        [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
+            const std::uint32_t voice = ctx.gpr[5] & 31u;
+            const std::uint32_t envelope1 = ctx.gpr[6];
+            const std::uint32_t envelope2 = ctx.gpr[7];
+            SasVoice &target = g_sas.voices[voice];
+            const int attack = static_cast<int>((envelope1 >> 8u) & 0x7Fu);
+            const int decay = static_cast<int>((envelope1 >> 4u) & 0x0Fu);
+            const int sustain = static_cast<int>(envelope1 & 0x0Fu);
+            const int release = static_cast<int>(envelope2 & 0x1Fu);
+            target.attack_rate = sas_simple_rate(static_cast<int>(envelope1 >> 8u));
+            target.attack_type = (envelope1 & 0x8000u) == 0u ? 0u : 2u;
+            target.decay_rate = sas_decay_rate((envelope1 >> 4u) & 0x0Fu);
+            target.decay_type = 3u; // exponential decrease
+            target.sustain_rate = sas_simple_sustain_rate(envelope2);
+            target.sustain_type = (envelope2 >> 14u) & 3u;
+            target.release_rate = sas_release_rate(envelope2);
+            target.release_type = (envelope2 & 0x20u) == 0u ? 1u : 3u;
+            target.sustain_level = std::min<std::uint32_t>(
+                ((envelope1 & 0x0Fu) + 1u) << 26u, kSasEnvelopeMax);
+            target.configured = true;
+            if (std::getenv("PSPRECOMP_TOW1_SAS_DIAG") != nullptr) {
+                static std::uint64_t log = 0;
+                if (log++ < 40u)
+                    std::cerr << "[tow1-sas] simple-adsr voice=" << voice
+                              << " env1=0x" << std::hex << envelope1
+                              << " env2=0x" << envelope2 << std::dec
+                              << " attack=" << attack << " decay=" << decay
+                              << " sustain=" << sustain << " release=" << release
+                              << "\n";
+            }
+            ctx.set_gpr(2, 0u);
+        });
+    runtime.register_hle("sceSasCore", 0x5F9529F6u, // __sceSasSetSL
+        [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
+            const std::uint32_t voice = ctx.gpr[5] & 31u;
+            g_sas.voices[voice].sustain_level =
+                std::min<std::uint32_t>(ctx.gpr[6], kSasEnvelopeMax);
+            g_sas.voices[voice].configured = true;
+            ctx.set_gpr(2, 0u);
+        });
+    runtime.register_hle("sceSasCore", 0xB7660A23u, // __sceSasSetNoise
+        [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
+            const std::uint32_t voice = ctx.gpr[5] & 31u;
+            const std::uint32_t clock =
+                std::min<std::uint32_t>(ctx.gpr[6], 0x3Fu);
+            g_sas.voices[voice].noise = clock != 0u;
+            g_sas.voices[voice].noise_clock = static_cast<int>(clock);
+            ctx.set_gpr(2, 0u);
+        });
+    runtime.register_hle("sceSasCore", 0x787D04D5u, // __sceSasSetPause
+        [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
+            const std::uint32_t mask = ctx.gpr[5];
+            const bool pause = ctx.gpr[6] != 0u;
+            for (std::size_t index = 0; index < g_sas.voices.size(); ++index) {
+                if ((mask & (1u << index)) == 0u) continue;
+                g_sas.voices[index].paused = pause;
+                if (pause)
+                    g_sas.pause_mask |= 1u << index;
+                else
+                    g_sas.pause_mask &= ~(1u << index);
+            }
+            ctx.set_gpr(2, 0u);
+        });
+    for (const std::uint32_t nid : {0x33D4AB37u, 0x267A6DD2u, 0xF983B186u,
+                                    0xD5A229C9u}) {
+        runtime.register_hle("sceSasCore", nid, // reverb type/param/send
             [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
                 ctx.set_gpr(2, 0u);
             });
     }
 
-    // Standalone Atrac3+ playback.  The opening movie's private stream is
-    // handled by tow1_atrac; in-game BGM/voice is optional for now, so report
-    // an exhausted stream instead of stopping on an unregistered import.
+    // Real sceAtrac3plus playback for in-game BGM/voice.  The guest passes a
+    // RIFF/AT3 image already in memory; FFmpeg demuxes it through an
+    // AVIOContext over a host copy of the bytes.
+    auto atrac_diag = []() {
+        static const bool enabled =
+            std::getenv("PSPRECOMP_TOW1_ATRAC_DIAG") != nullptr;
+        return enabled;
+    };
     runtime.register_hle("sceAtrac3plus", 0x7A20E7AFu, // sceAtracSetDataAndGetID
-        [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
-            if (std::getenv("PSPRECOMP_TOW1_ATRAC_DIAG") != nullptr) {
-                std::cerr << "[tow1-atrac3] set-data size=" << ctx.gpr[5] << "\n";
+        [atrac_diag](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
+            const std::uint32_t address = ctx.gpr[4];
+            const std::uint32_t size = ctx.gpr[5];
+            auto stream = std::make_unique<tow1::Atrac3Stream>();
+            std::string error;
+            const std::uint8_t *data =
+                size >= 16u && rt.memory().contains(address, size)
+                ? rt.memory().raw_pointer(address, size)
+                : nullptr;
+            if (data == nullptr || !stream->open(data, size, error)) {
+                if (atrac_diag()) {
+                    std::cerr << "[tow1-atrac3] set-data failed addr=0x"
+                              << std::hex << address << std::dec
+                              << " size=" << size << " error=\"" << error
+                              << "\"\n";
+                }
+                ctx.set_gpr(2, 0x80630003u);
+                return;
             }
-            ctx.set_gpr(2, 1u);
+            const std::int32_t id = g_next_atrac_id++;
+            AtracSlot slot;
+            slot.stream = std::move(stream);
+            g_atrac_streams[id] = std::move(slot);
+            if (atrac_diag()) {
+                const tow1::Atrac3Stream &opened = *g_atrac_streams[id].stream;
+                std::cerr << "[tow1-atrac3] set-data id=" << id
+                          << " addr=0x" << std::hex << address << std::dec
+                          << " size=" << size
+                          << " rate=" << opened.sample_rate()
+                          << " channels=" << opened.channels()
+                          << " samples=" << opened.total_samples()
+                          << " loop=[" << opened.loop_start_sample() << ","
+                          << opened.loop_end_sample() << ")\n";
+            }
+            ctx.set_gpr(2, static_cast<std::uint32_t>(id));
         });
     runtime.register_hle("sceAtrac3plus", 0x6A8C3CD5u, // sceAtracDecodeData
         [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
+            const auto slot = g_atrac_streams.find(
+                static_cast<std::int32_t>(ctx.gpr[4]));
+            if (slot == g_atrac_streams.end()) {
+                if (ctx.gpr[6] != 0u && rt.memory().contains(ctx.gpr[6], 4u))
+                    rt.memory().store32(ctx.gpr[6], 0u);
+                if (ctx.gpr[7] != 0u && rt.memory().contains(ctx.gpr[7], 4u))
+                    rt.memory().store32(ctx.gpr[7], 1u);
+                if (ctx.gpr[8] != 0u && rt.memory().contains(ctx.gpr[8], 4u))
+                    rt.memory().store32(ctx.gpr[8], 0xFFFFFFFFu);
+                ctx.set_gpr(2, 0x80630003u);
+                return;
+            }
+            constexpr std::size_t kMaxFrames = 2048;
+            constexpr std::size_t kMaxBytes =
+                kMaxFrames * 2u * sizeof(std::int16_t);
+            std::int16_t scratch[kMaxFrames * 2u]{};
+            std::int16_t *destination = scratch;
             const std::uint32_t output = ctx.gpr[5];
-            const std::uint32_t samples = ctx.gpr[6];
-            const std::uint32_t end = ctx.gpr[7];
-            if (output != 0u && rt.memory().contains(output, 4096u)) {
-                rt.memory().zero(output, 4096u);
+            if (output != 0u && rt.memory().contains(output, kMaxBytes)) {
+                auto *pointer = reinterpret_cast<std::int16_t *>(
+                    rt.memory().raw_pointer(output, kMaxBytes));
+                if (pointer != nullptr) destination = pointer;
             }
-            if (samples != 0u && rt.memory().contains(samples, 4u)) {
-                rt.memory().store32(samples, 0u);
-            }
-            if (end != 0u && rt.memory().contains(end, 4u)) {
-                rt.memory().store32(end, 1u);
-            }
+            const auto decoded =
+                slot->second.stream->decode(destination, kMaxFrames);
+            if (ctx.gpr[6] != 0u && rt.memory().contains(ctx.gpr[6], 4u))
+                rt.memory().store32(
+                    ctx.gpr[6], static_cast<std::uint32_t>(decoded.samples));
+            if (ctx.gpr[7] != 0u && rt.memory().contains(ctx.gpr[7], 4u))
+                rt.memory().store32(ctx.gpr[7], decoded.end ? 1u : 0u);
+            // The whole AT3 image is resident, matching PSP_ATRAC_ALLDATA_IS_ON_MEMORY.
+            if (ctx.gpr[8] != 0u && rt.memory().contains(ctx.gpr[8], 4u))
+                rt.memory().store32(ctx.gpr[8], 0xFFFFFFFFu);
             ctx.set_gpr(2, 0u);
         });
     runtime.register_hle("sceAtrac3plus", 0xA2BBA8BEu, // sceAtracGetSoundSample
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
-            if (ctx.gpr[5] != 0u && rt.memory().contains(ctx.gpr[5], 4u)) {
-                rt.memory().store32(ctx.gpr[5], 0u);
+        [atrac_diag](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
+            const auto slot = g_atrac_streams.find(
+                static_cast<std::int32_t>(ctx.gpr[4]));
+            if (slot == g_atrac_streams.end()) {
+                ctx.set_gpr(2, 0x80630003u);
+                return;
             }
-            if (ctx.gpr[6] != 0u && rt.memory().contains(ctx.gpr[6], 4u)) {
-                rt.memory().store32(ctx.gpr[6], 0u);
-            }
-            if (ctx.gpr[7] != 0u && rt.memory().contains(ctx.gpr[7], 4u)) {
-                rt.memory().store32(ctx.gpr[7], 0u);
+            const tow1::Atrac3Stream &stream = *slot->second.stream;
+            if (ctx.gpr[5] != 0u && rt.memory().contains(ctx.gpr[5], 4u))
+                rt.memory().store32(ctx.gpr[5],
+                                    static_cast<std::uint32_t>(stream.total_samples()));
+            if (ctx.gpr[6] != 0u && rt.memory().contains(ctx.gpr[6], 4u))
+                rt.memory().store32(
+                    ctx.gpr[6], static_cast<std::uint32_t>(stream.loop_start_sample()));
+            if (ctx.gpr[7] != 0u && rt.memory().contains(ctx.gpr[7], 4u))
+                rt.memory().store32(
+                    ctx.gpr[7], static_cast<std::uint32_t>(stream.loop_end_sample()));
+            if (atrac_diag()) {
+                std::cerr << "[tow1-atrac3] sound-sample id=" << ctx.gpr[4]
+                          << " end=" << stream.total_samples()
+                          << " loop=[" << stream.loop_start_sample() << ","
+                          << stream.loop_end_sample() << ")\n";
             }
             ctx.set_gpr(2, 0u);
         });
     runtime.register_hle("sceAtrac3plus", 0x868120B5u, // sceAtracSetLoopNum
-        [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
+        [atrac_diag](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
+            const auto slot = g_atrac_streams.find(
+                static_cast<std::int32_t>(ctx.gpr[4]));
+            if (slot != g_atrac_streams.end()) {
+                const int loops = static_cast<int>(ctx.gpr[5]);
+                slot->second.stream->set_loop_count(loops);
+                if (atrac_diag()) {
+                    std::cerr << "[tow1-atrac3] loop-num id=" << ctx.gpr[4]
+                              << " loops=" << loops << "\n";
+                }
+            }
             ctx.set_gpr(2, 0u);
         });
     runtime.register_hle("sceAtrac3plus", 0x61EB33F5u, // sceAtracReleaseAtracID
-        [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
+        [atrac_diag](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
+            const auto erased = g_atrac_streams.erase(
+                static_cast<std::int32_t>(ctx.gpr[4]));
+            if (atrac_diag()) {
+                std::cerr << "[tow1-atrac3] release id=" << ctx.gpr[4]
+                          << " found=" << (erased != 0u) << "\n";
+            }
             ctx.set_gpr(2, 0u);
         });
 
@@ -3672,6 +4554,10 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
                     ? rt.memory().load32(ringbuffer + 32u) : 0u;
             rt.memory().store32(handle + 20u, upper_bound);
             g_mpeg_video_eof = false;
+            g_atrac_eof = false;
+            g_avc_stop_pending = 0u;
+            g_avc_drain_frame = false;
+            g_atrac_drain_frame = false;
             MpegState state{};
             state.address = mpeg_address;
             state.work = work;
@@ -3726,6 +4612,10 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
             }
             const std::uint32_t size = byte_swap32(rt.memory().load32(buffer + 0x0Cu));
             rt.memory().store32(out, size);
+            g_mpeg_stream_size = size;
+            g_mpeg_bytes_fed = 0u;
+            if (mpeg_diag())
+                std::cerr << "[tow1-mpeg] stream-size=" << size << "\n";
             ctx.set_gpr(2, 0u);
         });
     runtime.register_hle("sceMpeg", 0xB5F6DC87u, // sceMpegRingbufferAvailableSize
@@ -3791,13 +4681,42 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
                           << " num=" << ctx.gpr[5] << " avail=" << ctx.gpr[6] << "\n";
             }
             const std::uint32_t packets = rt.memory().load32(ringbuffer + 0u);
-            rt.memory().store32(ringbuffer + 8u, packets);
-            rt.memory().store32(ringbuffer + 12u, packets);
-            ctx.set_gpr(2, ctx.gpr[5]);
+            const std::uint32_t used = rt.memory().load32(ringbuffer + 12u);
+            const std::uint32_t available = packets > used ? packets - used : 0u;
+            std::uint32_t granted = ctx.gpr[5];
+            if (granted > available) granted = available;
+            if (g_mpeg_stream_size != 0u) {
+                const std::uint64_t remaining =
+                    g_mpeg_stream_size > g_mpeg_bytes_fed
+                        ? g_mpeg_stream_size - g_mpeg_bytes_fed : 0u;
+                const std::uint64_t remaining_packets =
+                    (remaining + 2047u) / 2048u;
+                if (remaining_packets == 0u) {
+                    // End of the PMF stream: the real read callback returns 0
+                    // so the guest's pump can converge on s2 == s3.
+                    granted = 0u;
+                } else if (static_cast<std::uint64_t>(granted) > remaining_packets) {
+                    granted = static_cast<std::uint32_t>(remaining_packets);
+                }
+            }
+            g_mpeg_bytes_fed += static_cast<std::uint64_t>(granted) * 2048u;
+            if (g_mpeg_stream_size != 0u && g_mpeg_bytes_fed > g_mpeg_stream_size)
+                g_mpeg_bytes_fed = g_mpeg_stream_size;
+            rt.memory().store32(ringbuffer + 8u,
+                                rt.memory().load32(ringbuffer + 8u) + granted);
+            rt.memory().store32(ringbuffer + 12u, used + granted);
+            ctx.set_gpr(2, granted);
         });
     runtime.register_hle("sceMpeg", 0x800C44DFu, // sceMpegAtracDecode
         [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
             const std::uint32_t init = ctx.gpr[7];
+            if (g_atrac_drain_frame) {
+                g_atrac_drain_frame = false;
+                if (init != 0u && rt.memory().contains(init, 4u))
+                    rt.memory().store32(init, 1u);
+                ctx.set_gpr(2, 0u);
+                return;
+            }
             if (mpeg_diag()) {
                 std::cerr << "[tow1-mpeg] atrac-decode mpeg=" << psprecomp::hex32(ctx.gpr[4])
                           << " au=" << psprecomp::hex32(ctx.gpr[5])
@@ -3811,6 +4730,23 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
                 if (ensure_atrac_player(rt, error)) {
                     std::vector<std::uint8_t> pcm(8192u);
                     decoded_bytes = g_atrac_player->read_pcm(pcm.data(), pcm.size());
+                    if (decoded_bytes == 0u && g_atrac_player->decoded_frames() > 0u) {
+                        // The movie's Atrac track is exhausted.  The PSP API
+                        // signals this through a final, empty decode rather
+                        // than a hard error; returning 0x80618001 here wedged
+                        // the guest sound thread.  Keep the successful return
+                        // and remember the soft EOF so the audio "frame
+                        // ready" flag stays asserted for the movie teardown.
+                        g_atrac_eof = true;
+                        if (mpeg_diag()) {
+                            static bool logged = false;
+                            if (!logged) {
+                                logged = true;
+                                std::cerr << "[tow1-mpeg] soft audio EOF frames="
+                                          << g_atrac_player->decoded_frames() << "\n";
+                            }
+                        }
+                    }
                     if (mpeg_diag()) {
                         static std::uint32_t reads = 0u;
                         if (reads < 8u) {
@@ -3828,13 +4764,22 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
                 }
             }
             if (init != 0u && rt.memory().contains(init, 4u))
-                rt.memory().store32(init, decoded_bytes != 0u ? 1u : 0u);
+                rt.memory().store32(init,
+                    (decoded_bytes != 0u || g_atrac_eof) ? 1u : 0u);
             ctx.set_gpr(2, 0u);
         });
     runtime.register_hle("sceMpeg", 0xFE246728u, // sceMpegGetAvcAu
         [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
             const std::uint32_t au = ctx.gpr[6];
             const std::uint32_t attr = ctx.gpr[7];
+            if (g_mpeg_video_eof && ringbuffer_used(rt, ctx.gpr[4]) == 0u) {
+                if (au != 0u && rt.memory().contains(au, 0x18u))
+                    rt.memory().zero(au, 0x18u);
+                if (attr != 0u && rt.memory().contains(attr, 4u))
+                    rt.memory().store32(attr, 0u);
+                ctx.set_gpr(2, 0x80618001u); // end of video stream
+                return;
+            }
             if (mpeg_diag()) {
                 std::cerr << "[tow1-mpeg] get-avc mpeg=" << psprecomp::hex32(ctx.gpr[4])
                           << " stream=" << psprecomp::hex32(ctx.gpr[5])
@@ -3846,12 +4791,30 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
             }
             if (attr != 0u && rt.memory().contains(attr, 4u))
                 rt.memory().store32(attr, 0u);
+            // After the host stream ends the guest still expects to drain the
+            // AUs that are already sitting in its ringbuffer.  The host decoder
+            // has no more frames, so release the buffered remainder in one go;
+            // the guest only observes it through AvailableSize.
+            g_avc_drain_frame = g_mpeg_video_eof;
+            if (g_mpeg_video_eof)
+                ringbuffer_drain_all(rt, ctx.gpr[4]);
+            else
+                ringbuffer_consume_au(rt, ctx.gpr[4]);
             ctx.set_gpr(2, 0u);
         });
     runtime.register_hle("sceMpeg", 0xE1CE83A7u, // sceMpegGetAtracAu
         [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
             const std::uint32_t au = ctx.gpr[6];
             const std::uint32_t attr = ctx.gpr[7];
+            const bool atrac_ended = g_atrac_eof || g_mpeg_video_eof;
+            if (atrac_ended && ringbuffer_used(rt, ctx.gpr[4]) == 0u) {
+                if (au != 0u && rt.memory().contains(au, 0x18u))
+                    rt.memory().zero(au, 0x18u);
+                if (attr != 0u && rt.memory().contains(attr, 4u))
+                    rt.memory().store32(attr, 0u);
+                ctx.set_gpr(2, 0x80618001u); // end of audio stream
+                return;
+            }
             if (mpeg_diag()) {
                 std::cerr << "[tow1-mpeg] get-atrac mpeg=" << psprecomp::hex32(ctx.gpr[4])
                           << " stream=" << psprecomp::hex32(ctx.gpr[5])
@@ -3863,22 +4826,47 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
             }
             if (attr != 0u && rt.memory().contains(attr, 4u))
                 rt.memory().store32(attr, 0u);
+            g_atrac_drain_frame = atrac_ended;
+            if (atrac_ended)
+                ringbuffer_drain_all(rt, ctx.gpr[4]);
+            else
+                ringbuffer_consume_au(rt, ctx.gpr[4]);
             ctx.set_gpr(2, 0u);
         });
     runtime.register_hle("sceMpeg", 0x0E3C2E9Du, // sceMpegAvcDecode
         [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
             ++g_avc_decode_calls;
+            if (g_avc_drain_frame) {
+                // Draining an AU that was already buffered when the host
+                // stream ended: report a decoded frame so the guest's ring
+                // empties, but don't run the host decoder again.
+                g_avc_drain_frame = false;
+                const std::uint32_t init = ctx.gpr[8];
+                if (init != 0u && rt.memory().contains(init, 4u))
+                    rt.memory().store32(init, 1u);
+                ctx.set_gpr(2, 0u);
+                return;
+            }
             if (std::getenv("PSPRECOMP_TOW1_MPEG_UNPACED") == nullptr) {
                 using video_clock = std::chrono::steady_clock;
                 static video_clock::time_point next_video = video_clock::now();
                 const video_clock::time_point now = video_clock::now();
                 if (now < next_video) {
-                    if (ctx.gpr[8] != 0u && rt.memory().contains(ctx.gpr[8], 4u))
-                        rt.memory().store32(ctx.gpr[8], 1u);
+                    // The guest movie loop needs the "frame ready" flag to keep
+                    // its state machine moving.  Suppress it only before the
+                    // first decoded frame, so the initial black buffer is not
+                    // presented (that was the movie-start flicker).
+                    if (ctx.gpr[8] != 0u && rt.memory().contains(ctx.gpr[8], 4u)) {
+                        const bool have_frame =
+                            g_mpeg_player && g_mpeg_player->decoded_frames() > 0u;
+                        rt.memory().store32(ctx.gpr[8], have_frame ? 1u : 0u);
+                    }
                     ctx.set_gpr(2, 0u);
                     return;
                 }
-                next_video = now + std::chrono::microseconds(33366);
+                next_video += std::chrono::microseconds(33366);
+                if (next_video <= now)
+                    next_video = now + std::chrono::microseconds(33366);
             }
             const std::uint32_t init = ctx.gpr[8];
             const std::uint32_t buffer_ptr = ctx.gpr[7];
@@ -3903,6 +4891,10 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
             const bool skip_by_env =
                 std::getenv("PSPRECOMP_TOW1_SKIP_MOVIE") != nullptr &&
                 g_scheduler.now_us >= 5000000u;
+            // The opening movie is unskippable in the guest (playMovie sets
+            // flag 0xE94A4=1, so FUN_08b1ad88 bypasses its own pad read).  The
+            // host shortcut therefore accepts any button; Select/Start are the
+            // guest's event-movie skip buttons, not this movie's.
             if (!g_mpeg_video_eof &&
                 (window_buttons() != 0u || skip_by_env) &&
                 g_mpeg_player->decoded_frames() > 0u) {
@@ -3915,10 +4907,14 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
                 g_mpeg_frame, decoded_width, decoded_height);
             if (!decoded) {
                 g_mpeg_video_eof = true;
+                // A real PSP keeps a few decoded frames in the AVC display
+                // buffer after the last AU; the guest drains those via
+                // sceMpegAvcDecodeStop before it can finish the movie.
+                g_avc_stop_pending = 3u;
                 if (mpeg_diag()) std::cerr << "[tow1-mpeg] end of video stream\n";
                 if (init != 0u && rt.memory().contains(init, 4u))
                     rt.memory().store32(init, 0u);
-                ctx.set_gpr(2, 0u);
+                ctx.set_gpr(2, 0x80618001u); // end of video stream
                 return;
             }
             const std::uint32_t destination =
@@ -3964,8 +4960,13 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
     runtime.register_hle("sceMpeg", 0x740FCCD1u, // sceMpegAvcDecodeStop
         [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
             const std::uint32_t status = ctx.gpr[7];
+            std::uint32_t pending = 0u;
+            if (g_avc_stop_pending != 0u) {
+                pending = 1u;
+                --g_avc_stop_pending;
+            }
             if (status != 0u && rt.memory().contains(status, 4u))
-                rt.memory().store32(status, 0u);
+                rt.memory().store32(status, pending);
             ctx.set_gpr(2, 0u);
         });
     runtime.register_hle("sceMpeg", 0xBE45C5A6u, // sceMpegAvcDecodeMode
@@ -4066,6 +5067,24 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
                           << " sync=" << psprecomp::hex32(ctx.gpr[7]) << "\n";
             }
             ge_set_framebuffer(rt, g_framebuffer, g_framebuffer_stride, g_framebuffer_format);
+#if defined(__SWITCH__)
+            // Opt-in: drive the cooperative guest clock from wall time on each
+            // present.  The title task busy-polls the module queue, so without
+            // new virtual time the delayed cSoundManager never wakes and the
+            // title never submits GE lists.
+            if (std::getenv("PSPRECOMP_TOW1_WALL_CLOCK") != nullptr) {
+                static const auto wall_start = std::chrono::steady_clock::now();
+                const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - wall_start).count();
+                if (elapsed > 0 &&
+                    static_cast<std::uint64_t>(elapsed) > g_scheduler.now_us)
+                    g_scheduler.now_us = static_cast<std::uint64_t>(elapsed);
+                // Safe cooperative yield at present (outside the module queue):
+                // lets a delayed worker whose wall-clock deadline has passed run.
+                delay_current_thread(rt, ctx, 0u);
+                return;
+            }
+#endif
             if (std::getenv("PSPRECOMP_TOW1_VBLANK_DIAG") != nullptr) {
                 static std::uint64_t frames = 0u;
                 static std::uint64_t last_avc = 0u;

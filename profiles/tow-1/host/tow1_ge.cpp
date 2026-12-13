@@ -5,6 +5,7 @@
 #include "psprecomp/common.hpp"
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <deque>
@@ -212,9 +213,75 @@ bool run_list(psprecomp::Runtime &runtime, std::uint32_t list, std::uint32_t sta
             vcs::GeRenderStats stats{};
             std::string error;
             ++g_prim_count;
-            if (!vcs::render_ge_primitive(memory, g_ge.commands, g_ge.transform,
+            if (std::getenv("PSPRECOMP_TOW1_TITLE_GE") != nullptr &&
+                window_post_osk_present_count() > 3600u) {
+                const std::uint32_t present = window_post_osk_present_count();
+                static std::uint32_t last_title_present = 0u;
+                static unsigned prims_this_present = 0u;
+                static bool dumped_list = false;
+                if (!dumped_list) {
+                    dumped_list = true;
+                    std::cerr << "[tow1-title-list] start="
+                              << psprecomp::hex32(start) << "\n";
+                    for (std::uint32_t word = 0u; word < 96u; ++word) {
+                        const std::uint32_t at = start + word * 4u;
+                        if (!memory.contains(at, 4u)) break;
+                        std::cerr << "  L+" << word * 4u << "="
+                                  << psprecomp::hex32(memory.load32(at)) << "\n";
+                    }
+                }
+                if (present != last_title_present) {
+                    last_title_present = present;
+                    prims_this_present = 0u;
+                }
+                if (prims_this_present < 2u) {
+                    ++prims_this_present;
+                    std::cerr << "[tow1-title-ge] present=" << present
+                              << " prim=" << psprecomp::hex32(data)
+                              << " type=" << ((data >> 16u) & 7u)
+                              << " count=" << (data & 0xFFFFu)
+                              << " texaddr=" << psprecomp::hex32(g_ge.commands[0xA0u])
+                              << " texfmt=" << psprecomp::hex32(g_ge.commands[0xC3u])
+                              << " texen=" << psprecomp::hex32(g_ge.commands[0x1Eu])
+                              << " vtype=" << psprecomp::hex32(g_ge.commands[0x12u])
+                              << " vaddr=" << psprecomp::hex32(g_ge.vertex_address)
+                              << " iaddr=" << psprecomp::hex32(g_ge.index_address)
+                              << " list=" << psprecomp::hex32(start);
+                    if (memory.contains(0x08FF4400u, 16u)) {
+                        std::cerr << " pal=";
+                        for (std::uint32_t i = 0u; i < 4u; ++i)
+                            std::cerr << psprecomp::hex32(memory.load32(0x08FF4400u + i * 4u))
+                                      << ",";
+                    }
+                    if (memory.contains(0x08FD45C0u, 16u)) {
+                        std::cerr << " tex=";
+                        for (std::uint32_t i = 0u; i < 4u; ++i)
+                            std::cerr << psprecomp::hex32(memory.load32(0x08FD45C0u + i * 4u))
+                                      << ",";
+                    }
+                    std::cerr << "\n";
+                }
+            }
+            const bool title_prim_log =
+                std::getenv("PSPRECOMP_TOW1_TITLE_GE") != nullptr &&
+                window_post_osk_present_count() > 3600u;
+            const bool rendered = vcs::render_ge_primitive(memory, g_ge.commands, g_ge.transform,
                                           g_ge.vertex_address, g_ge.index_address,
-                                          data, stats, error, 1u)) {
+                                          data, stats, error, 1u);
+            if (title_prim_log) {
+                static std::uint32_t title_stats = 0u;
+                if (title_stats < 20u) {
+                    ++title_stats;
+                    std::cerr << "[tow1-title-stats] prims=" << stats.primitives
+                              << " verts=" << stats.decoded_vertices
+                              << " tris=" << stats.triangles
+                              << " pixels=" << stats.pixels_written
+                              << " offset=" << psprecomp::hex32(g_ge.offset_address)
+                              << " rendered=" << (rendered ? 1 : 0)
+                              << " error=\"" << error << "\"\n";
+                }
+            }
+            if (!rendered) {
                 if (!logged_error) {
                     logged_error = true;
                     std::cerr << "[tow1-ge] PRIM at " << psprecomp::hex32(op_pc)
@@ -389,13 +456,50 @@ void trace_ge_list_meta(psprecomp::GuestMemory &memory, std::uint32_t list,
     std::cerr << "\n";
 }
 
+void force_title_node_visible(psprecomp::Runtime &runtime) {
+    if (std::getenv("PSPRECOMP_TOW1_FORCE_TITLE_NODE") == nullptr ||
+        window_post_osk_present_count() <= 3600u) return;
+    auto &memory = runtime.memory();
+    if (!memory.contains(0x08D42228u, 4u)) return;
+    const std::uint32_t obj1 = memory.load32(0x08D42228u);
+    if (obj1 == 0u || !memory.contains(obj1 + 60u, 4u)) return;
+    const std::uint32_t sentinel = memory.load32(obj1 + 60u);
+    if (sentinel == 0u || !memory.contains(sentinel, 4u)) return;
+    const std::uint32_t node = memory.load32(sentinel);
+    if (node == 0u || node == sentinel || !memory.contains(node + 8u, 4u)) return;
+    const std::uint32_t element = memory.load32(node + 8u);
+    if (element == 0u || !memory.contains(element + 48u, 4u)) return;
+    const std::uint32_t vis = memory.load32(element + 48u);
+    if (vis != 0u && memory.contains(vis + 4u, 1u)) memory.store8(vis + 4u, 1u);
+}
+
 void execute_ge_list(psprecomp::Runtime &runtime, std::uint32_t list,
                      std::uint32_t stall) {
+    force_title_node_visible(runtime);
     const std::uint64_t prims_before = g_prim_count;
     const std::uint64_t pixels_before = g_pixels_written;
     const std::uint64_t triangles_before = g_triangles;
     const std::uint64_t commands_before = g_commands_executed;
+    // Time split between the guest CPU and the software rasterizer.  On slow
+    // targets (the Switch build, or an emulator running it) this separates
+    // "the game logic is slow" from "the GE pixel loop is slow".
+    static const bool time_diag =
+        std::getenv("PSPRECOMP_TOW1_GE_TIME_DIAG") != nullptr;
+    static std::uint64_t timed_lists = 0u;
+    static double timed_ms = 0.0;
+    const auto started = std::chrono::steady_clock::now();
     (void)run_list(runtime, list, stall);
+    if (time_diag) {
+        const double ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - started).count();
+        timed_ms += ms;
+        if ((++timed_lists % 30u) == 0u) {
+            std::cerr << "[tow1-ge-time] lists=" << timed_lists
+                      << " avg_ms=" << (timed_ms / 30.0)
+                      << " last_ms=" << ms << "\n";
+            timed_ms = 0.0;
+        }
+    }
     if (ge_stats()) {
         std::cerr << "[tow1-ge-stats] list=" << psprecomp::hex32(list)
                   << " commands=" << (g_commands_executed - commands_before)
