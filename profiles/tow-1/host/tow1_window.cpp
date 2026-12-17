@@ -230,17 +230,23 @@ void window_present(const psprecomp::GuestMemory &memory, std::uint32_t address,
         dump_path != nullptr && *dump_path != '\0') {
         static std::uint32_t dump_count = 0u;
         std::uint32_t dump_at = 0u;
+        const bool has_at = std::getenv("PSPRECOMP_TOW1_FRAME_DUMP_AT") != nullptr;
         if (const char *at_text = std::getenv("PSPRECOMP_TOW1_FRAME_DUMP_AT"))
             dump_at = static_cast<std::uint32_t>(std::strtoul(at_text, nullptr, 0));
         const bool dump_all = std::getenv("PSPRECOMP_TOW1_FRAME_DUMP_ALL") != nullptr;
         std::uint32_t dump_from = 0u;
         std::uint32_t dump_to = 0xFFFFFFFFu;
-        if (const char *from_text = std::getenv("PSPRECOMP_TOW1_FRAME_DUMP_FROM"))
+        bool has_range = false;
+        if (const char *from_text = std::getenv("PSPRECOMP_TOW1_FRAME_DUMP_FROM")) {
             dump_from = static_cast<std::uint32_t>(std::strtoul(from_text, nullptr, 0));
-        if (const char *to_text = std::getenv("PSPRECOMP_TOW1_FRAME_DUMP_TO"))
+            has_range = true;
+        }
+        if (const char *to_text = std::getenv("PSPRECOMP_TOW1_FRAME_DUMP_TO")) {
             dump_to = static_cast<std::uint32_t>(std::strtoul(to_text, nullptr, 0));
-        const bool in_range = dump_count >= dump_from && dump_count <= dump_to;
-        if (dump_all || dump_count == dump_at || in_range) {
+            has_range = true;
+        }
+        const bool in_range = has_range && dump_count >= dump_from && dump_count <= dump_to;
+        if (dump_all || (has_at && dump_count == dump_at) || in_range) {
             std::string out_path = dump_path;
             if (std::getenv("PSPRECOMP_TOW1_FRAME_DUMP_NUMBERED") != nullptr)
                 out_path += "." + std::to_string(dump_count) + ".ppm";
@@ -255,6 +261,9 @@ void window_present(const psprecomp::GuestMemory &memory, std::uint32_t address,
                     out.write(rgb, 3);
                 }
             }
+            // std::exit does not run the ofstream destructor, so close the
+            // file explicitly or the last frame is written truncated.
+            out.close();
             if (std::getenv("PSPRECOMP_TOW1_EXIT_AFTER_FRAME_DUMP") != nullptr)
                 std::exit(0);
         }

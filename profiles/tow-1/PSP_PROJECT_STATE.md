@@ -305,6 +305,27 @@ Deferred/real-contract work:
 
 Recent source changes:
 
+- Post-movie black screen reproduced headless (2026-12-14).  Paced runs
+  (`NO_WINDOW=1`, default vsync, ~60 presents/s) show:
+  - Natural movie end (103.9 s, 3120 frames): real black frame at present
+    7500 (~125 s); the title never renders.
+  - `SKIP_MOVIE=1` (skip fires ~5 s with frames decoded): the last movie
+    frame stays frozen on screen; `title.arc` is never opened.
+  - Both end in the same guest state by the watchdog: `user_main` spinning
+    in the movie-teardown loop `0x08B1A8F0`..`0x08B1AA88` (calls the
+    `sceMpeg*` thunks, `sceKernelWaitThreadEnd(7)` sees soundThread state
+    ready then completed), soundThread exits cleanly, `cSoundManager`
+    delayed at `0x08B1CE44`, `cSoundAtrac3` waiting at `0x08B1C364`,
+    `ModuleDispatcher` sleeping at `0x08B17FD8`.  No missing HLE/AOT stop.
+  - `PSPRECOMP_TOW1_WALL_CLOCK=1` is `#if defined(__SWITCH__)` only, so it
+    is a no-op on the PC host.  The PC guest clock comes from the
+    `sceDisplayGetVcount` tick / starvation boundary and tracks wall time
+    while presents are paced.
+  - `PSPRECOMP_TOW1_FRAME_DUMP` used to treat the default FROM=0..TO=MAX
+    range as active, so it always dumped frame 0 and exited when
+    `EXIT_AFTER_FRAME_DUMP` was set; `AT`/`FROM`/`TO` are now opt-in and the
+    file is closed before the exit.  (Earlier "black at present 12500" was
+    that frame-0 bug, not a real post-movie frame.)
 - Movie -> title handoff (2026-11-28): fixed on PC.  Setting `init=0` on every
   deferred `sceMpegAvcDecode` fixed the movie-start flicker but stranded the
   title state machine at `0x08B180FC`.  The handler now writes `init=1` once a
