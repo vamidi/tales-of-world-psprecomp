@@ -18,6 +18,9 @@ void window_arm_post_osk_capture(const char *path);
 void window_schedule_post_osk_input(std::uint32_t mask, std::uint32_t delay_frames,
                                     std::uint32_t hold_frames);
 void window_mark_post_osk();
+// True once the guest has passed the name-entry OSK, i.e. the present counter
+// is a gameplay clock instead of the total present count since boot.
+bool window_post_osk_armed();
 std::uint32_t window_post_osk_present_count();
 void window_shutdown();
 

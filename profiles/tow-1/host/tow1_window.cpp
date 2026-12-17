@@ -309,8 +309,12 @@ void window_present(const psprecomp::GuestMemory &memory, std::uint32_t address,
             std::exit(0);
     }
 
-    if (!g_enabled.load()) return;
-    presenter::pump();
+    if (g_enabled.load()) presenter::pump();
+    // Pace presents even when the presenter is disabled (headless runs).
+    // Without this the guest spins through display presents while the movie
+    // decoder is still gated on wall-clock time, so present-count schedules
+    // (FORCE_TOWN_AT_PRESENT, capture ranges) fire long before the scene they
+    // are meant to target.
     if (std::getenv("PSPRECOMP_TOW1_VSYNC") == nullptr ||
         std::strcmp(std::getenv("PSPRECOMP_TOW1_VSYNC"), "0") != 0) {
         using clock = std::chrono::steady_clock;
@@ -321,6 +325,7 @@ void window_present(const psprecomp::GuestMemory &memory, std::uint32_t address,
         next_present += frame_time;
         if (next_present < now) next_present = now + frame_time;
     }
+    if (!g_enabled.load()) return;
     presenter::submit(frame.data(), kWidth, kHeight);
     {
         std::lock_guard lock(g_mutex);
@@ -361,6 +366,10 @@ void window_arm_post_osk_capture(const char *path) {
 
 void window_mark_post_osk() {
     g_post_osk_present_base = g_present_count;
+}
+
+bool window_post_osk_armed() {
+    return g_post_osk_present_base != 0u;
 }
 
 std::uint32_t window_post_osk_present_count() {

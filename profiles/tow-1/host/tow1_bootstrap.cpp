@@ -82,6 +82,7 @@ void request_task_pre_dispatch(psprecomp::Runtime &runtime, psprecomp::AllegrexC
 void force_town_pre_dispatch(psprecomp::Runtime &runtime, psprecomp::AllegrexContext &ctx,
                              std::uint32_t, std::int32_t) {
     if (!g_force_used && !g_force_active &&
+        window_post_osk_armed() &&
         window_post_osk_present_count() >= g_force_target_present) {
         g_force_saved_context = ctx;
         g_force_active = true;
