@@ -378,6 +378,14 @@ Recent source changes:
       works; the missing piece is the logo prim + its texture upload into
       the title sublist after the movie.  Also see the pre-existing
       `TOW1_PPT_DIAG`/`TOW1_PPT_UPLOAD` hooks in `tow1_hle.cpp`.
+  - PPSSPP breakpoint at the PPT upload/render entry `0x08B0CA9C` hit
+    repeatedly (still at the same PC after resume) while the title is up:
+    `a0 = 0x09FD88C0` (stack PPT descriptor; `+0x0C` points to the string
+    `0x08BB4AC0` = `TitleArchive/logo480-272.ppt`, `+0x20=0x1D0`,
+    `+0x24=0xB8`), `a1 = 0x08BB4570` (sprite vtable).  The recomp's
+    `TOW1_PPT_DIAG` log shows the `0x08B0CA9C` calls only before the movie
+    (before `soundThread` is created) - none after the skip/title loop - so
+    the post-movie title loop in the recomp never re-renders the logo PPT.
 - Movie -> title handoff (2026-11-28): fixed on PC.  Setting `init=0` on every
   deferred `sceMpegAvcDecode` fixed the movie-start flicker but stranded the
   title state machine at `0x08B180FC`.  The handler now writes `init=1` once a
