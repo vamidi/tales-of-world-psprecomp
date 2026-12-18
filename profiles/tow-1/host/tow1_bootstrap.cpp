@@ -236,6 +236,35 @@ int run(const std::filesystem::path &executable,
                     std::cerr << "[tow1-watchdog] elapsed; dumping thread state\n"
                               << std::flush;
                     report_threads();
+                    // The scheduler record only holds each thread's PC at its
+                    // last boundary; a chained guest spin loop keeps running
+                    // past that.  Sample the live CPU PC so the dump shows where
+                    // the guest actually is.
+                    if (g_runtime_for_exit_report != nullptr) {
+                        for (int sample = 0; sample < 5; ++sample) {
+                            std::cerr << "[tow1-watchdog] live_pc="
+                                      << psprecomp::hex32(
+                                             g_runtime_for_exit_report->cpu().pc)
+                                      << " dispatch_pc="
+                                      << psprecomp::hex32(
+                                             psprecomp::runtime_dispatch_pc())
+                                      << "\n" << std::flush;
+                            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                        }
+                        auto &memory = g_runtime_for_exit_report->memory();
+                        const auto word = [&memory](std::uint32_t at) {
+                            return memory.contains(at, 4u) ? memory.load32(at) : 0u;
+                        };
+                        std::cerr
+                            << "[tow1-watchdog] state movie_flag="
+                            << psprecomp::hex32(word(0x08E0C2A4u))
+                            << " sound_uid=" << word(0x08DB1F74u)
+                            << " task=" << psprecomp::hex32(word(0x08D42228u))
+                            << " scene_cb="
+                            << psprecomp::hex32(word(0x08E136E4u + 4u)) << ","
+                            << psprecomp::hex32(word(0x08E136E4u + 12u)) << "\n"
+                            << std::flush;
+                    }
                     std::cerr.flush();
                     std::exit(0);
                 }).detach();

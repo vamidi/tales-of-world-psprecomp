@@ -310,13 +310,12 @@ Recent source changes:
   - Natural movie end (103.9 s, 3120 frames): real black frame at present
     7500 (~125 s); the title never renders.
   - `SKIP_MOVIE=1` (skip fires ~5 s with frames decoded): the last movie
-    frame stays frozen on screen; `title.arc` is never opened.
-  - Both end in the same guest state by the watchdog: `user_main` spinning
-    in the movie-teardown loop `0x08B1A8F0`..`0x08B1AA88` (calls the
-    `sceMpeg*` thunks, `sceKernelWaitThreadEnd(7)` sees soundThread state
-    ready then completed), soundThread exits cleanly, `cSoundManager`
-    delayed at `0x08B1CE44`, `cSoundAtrac3` waiting at `0x08B1C364`,
-    `ModuleDispatcher` sleeping at `0x08B17FD8`.  No missing HLE/AOT stop.
+    frame stays frozen on screen.
+  - Both end in the same thread state by the watchdog (the `user_main`
+    PC there is a stale scheduler boundary, see the 2026-12-18 trace):
+    soundThread finishes, `cSoundManager` delayed at `0x08B1CE44`,
+    `cSoundAtrac3` waiting at `0x08B1C364`, `ModuleDispatcher` sleeping at
+    `0x08B17FD8`.  No missing HLE/AOT stop.
   - `PSPRECOMP_TOW1_WALL_CLOCK=1` is `#if defined(__SWITCH__)` only, so it
     is a no-op on the PC host.  The PC guest clock comes from the
     `sceDisplayGetVcount` tick / starvation boundary and tracks wall time
@@ -326,6 +325,30 @@ Recent source changes:
     `EXIT_AFTER_FRAME_DUMP` was set; `AT`/`FROM`/`TO` are now opt-in and the
     file is closed before the exit.  (Earlier "black at present 12500" was
     that frame-0 bug, not a real post-movie frame.)
+  - Ghidra trace (2026-12-18).  The guest is **not** stuck: the scheduler
+    record shows `user_main` at `0x08B1AA88` only because that was its last
+    scheduler boundary.  Live PC sampling at the watchdog (`live_pc=`)
+    shows the normal 60 Hz frame loop: `sceDisplaySetFrameBuf` stub
+    `0x08B7B870`, `sceGeListEnqueueHead` `0x08B7B8E8`,
+    `sceGeListUpdateStallAddr` `0x08B7B900`, `sceDisplayGetVcount`
+    `0x08B7B898`, in the present helper `FUN_08b1f1a4` (`0x08B1F3D8`).
+    Call graph: `FUN_088055dc` (main mode loop) calls movie task
+    `FUN_08b10540` when `0x0933D0 != 0`; it calls `FUN_08b1a5b8` (playMovie,
+    sets flag `0x08E0C2A4=1`), which drives `FUN_08b1ad88` then
+    `sceKernelWaitThreadEnd(7)` + `sceKernelDeleteThread(7)` and returns to
+    the frame loop.  `title_setup` (`0x088216AC`) runs at present 30, the
+    movie starts at present 529; `title.arc` and its PPT members are loaded
+    from the ISO at boot (last read `lseek -> 0x3ED8000`, 296960 bytes).
+    After the movie the frame loop still calls `ge_setup_08B0C484`,
+    `scene_draw_08B0B980`, `drawer_08B1479C`, `font_flush_08B1F17C` every
+    second, but the only GE list executed is the movie root list
+    `0x48E0F740` (39 commands, 2 prims, `triangles=0`, 261120 pixels) -
+    the video blit - re-run every frame.  No title prim or sublist is
+    submitted.  State words at 25 s (skip path):
+    `movie_flag 0x08E0C2A4=1` (only `FUN_08b1a5b8` stores it, =1 at entry;
+    no store to 0 in the corpus), `sound_uid[0x08DB1F74]=7`,
+    `scene_cb[0x08E136E4+4,+12]=0,0`.  Watchdog now prints `live_pc`,
+    `dispatch_pc`, and these state words.
 - Movie -> title handoff (2026-11-28): fixed on PC.  Setting `init=0` on every
   deferred `sceMpegAvcDecode` fixed the movie-start flicker but stranded the
   title state machine at `0x08B180FC`.  The handler now writes `init=1` once a
