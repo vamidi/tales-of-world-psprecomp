@@ -1,0 +1,36 @@
+{
+  "$schema": "https://recomp.fyi/schema/v1.json",
+  "game": "Tales of the World: Radiant Mythology",
+  "system": "PSP",
+  "type": "recomp",
+  "original": {
+    "region": "Europe",
+    "revision": "1.00",
+    "serial": "ULES00837"
+  },
+  "project": "Tales of World PSPRecomp",
+  "status": "playable",
+  "targets": [
+    "Windows",
+    "Switch"
+  ],
+  "toolchain": "PSPRecomp",
+  "approach": "Static recompilation of the PSP PRX into C++ AOT units, run through a custom HLE runtime with a software GE rasterizer.",
+  "maintainers": [
+    {
+      "name": "vamidi",
+      "link": "https://github.com/vamidi"
+    }
+  ],
+  "help": [
+    "switch development"
+  ],
+  "tags": [
+    "PSP",
+    "recompilation",
+    "C++",
+    "HLE",
+    "Switch"
+  ],
+  "notes": "Boots through the opening movie, title screen and menus, character creation (OSK), field movement, camera and field menu, the first soldier battle and battle menus, post-battle dialogue, town NPC interaction and the Ailily guild cutscene. PC and Switch builds share the 48,181-seed AOT corpus (654 units); HLE covers 252 imports with real H.264/ATRAC3+ movie decode, SAS/Atrac3+ audio, host font rendering and a software GE rasterizer. Next: guild quest counter/list, complete-story testing, real save/load and the deferred sceNet* multiplayer imports. The 2026-12-14 PC headless run records a post-movie black screen where title.arc never opens; the port is not yet end-to-end playable."
+}

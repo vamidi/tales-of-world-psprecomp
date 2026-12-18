@@ -1,0 +1,36 @@
+{
+  "$schema": "https://recomp.fyi/schema/v1.json",
+  "game": "Tales of the World: Radiant Mythology 2",
+  "system": "PSP",
+  "type": "recomp",
+  "original": {
+    "region": "Japan",
+    "revision": "1.01",
+    "serial": "ULJS00175"
+  },
+  "project": "Tales of World PSPRecomp",
+  "status": "in-progress",
+  "targets": [
+    "Windows",
+    "Switch"
+  ],
+  "toolchain": "PSPRecomp",
+  "approach": "Static recompilation of the PSP PRX into C++ AOT units, run through a custom HLE runtime with a software GE rasterizer.",
+  "maintainers": [
+    {
+      "name": "vamidi",
+      "link": "https://github.com/vamidi"
+    }
+  ],
+  "help": [
+    "switch development"
+  ],
+  "tags": [
+    "PSP",
+    "recompilation",
+    "C++",
+    "HLE",
+    "Switch"
+  ],
+  "notes": "AOT coverage is complete: 38,213 analyzer seeds plus two extra prologues across 567 units, with no missing-AOT/HLE stop recorded. Boot, opening movie, title screen and title archive load verified; character creation, OSK name entry and the field are reachable, and the 32-voice SAS/Atrac3+ audio stack decodes movie/effect audio. Remaining gap to full playability: the field scenario/quest qdata path and party actor spawn, BGM wake-up, real save/load and sceNet* multiplayer. Future work is verified on the Windows host; the native Switch build is kept as reference. The profile targets a ULJS00175 English-patched ISO."
+}
