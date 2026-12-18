@@ -349,6 +349,35 @@ Recent source changes:
     no store to 0 in the corpus), `sound_uid[0x08DB1F74]=7`,
     `scene_cb[0x08E136E4+4,+12]=0,0`.  Watchdog now prints `live_pc`,
     `dispatch_pc`, and these state words.
+  - PPSSPP A/B (2026-12-18, PPSSPP v1.20.4 in `C:\PPSSPP-MCP-v0.2.0`,
+    debugger port 52814, `ppsspp.ini` `RemoteDebuggerOnStartup=True`):
+    PPSSPP reaches the title screen ~2 min after boot ("Tales of the World:
+    Radiant Mythology" logo, "PRESS START button", forest background).
+    - Same normal frame loop (`pc=0x08B1F218` in `FUN_08b1f1a4`), same movie
+      flag `0x08E0C2A4 = 1`, same zero callbacks at `0x08E136E4+4/+12` -
+      those are **not** the bug (corrects the NX handoff guess).
+    - PPSSPP's title also enqueues `sceGeListEnQueue(list=0x48E0F740,
+      stall=0x48E0F740)`; `0x08E0F740` content matches ours word-for-word
+      except the double-buffer FB offset word `0x9C000000` vs `0x9C088000`
+      (flip parity only; ours alternates 0x04000000 / 0x04088000).
+    - Sublists `0x084A0000` / `0x08400000`: same prims at the same offsets:
+      `0x19C` (`0x04060020`, 32 untextured vertices) and `0x238`
+      (`0x04050004`, textured 4-vertex quad).  The untextured prim is the
+      cloud background (the recomp renders it = the grey clouds frame).
+    - The logo block in PPSSPP's `0x084A0000` is a register-write run at
+      `0x1A0..0x238` (`0x1E000001` TEXEN, `0xC3000005` CLUT8,
+      `0xA80801E0` TEXBUF, `0xA0FB4A40` TEXADDR -> texture
+      `0x08FB4A40`, `0xB0FD4880` CLUT -> `0x08FD4880`, vtype
+      `0x12800102`, prim `0x04050004` at `0x238`).  In our recomp snapshot at
+      25 s and 60 s those words (`0x1EC..0x234`) are still zero and
+      `prim238=0`, `logo tex_word=0`; our title texture slots
+      `0x08FD45C0` / CLUT `0x08FF4400` are all `0xFF` / `0xFF000000`
+      (PPSSPP's sample of its own title texture/CLUT has real image data).
+    - Both PPTs do open and load (`BNG_for_psp.ppt`, `loader result=0` and
+      `logo480-272.ppt`, `loader result=0x08E98160`), so the file path
+      works; the missing piece is the logo prim + its texture upload into
+      the title sublist after the movie.  Also see the pre-existing
+      `TOW1_PPT_DIAG`/`TOW1_PPT_UPLOAD` hooks in `tow1_hle.cpp`.
 - Movie -> title handoff (2026-11-28): fixed on PC.  Setting `init=0` on every
   deferred `sceMpegAvcDecode` fixed the movie-start flicker but stranded the
   title state machine at `0x08B180FC`.  The handler now writes `init=1` once a

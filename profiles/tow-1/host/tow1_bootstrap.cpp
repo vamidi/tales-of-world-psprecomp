@@ -264,6 +264,41 @@ int run(const std::filesystem::path &executable,
                             << psprecomp::hex32(word(0x08E136E4u + 4u)) << ","
                             << psprecomp::hex32(word(0x08E136E4u + 12u)) << "\n"
                             << std::flush;
+                        std::cerr << "[tow1-watchdog] list08E0F740";
+                        for (std::uint32_t offset = 0u; offset < 256u; offset += 4u)
+                            std::cerr << " " << psprecomp::hex32(
+                                word(0x08E0F740u + offset));
+                        std::cerr << "\n" << std::flush;
+                        std::cerr << "[tow1-watchdog] tex08FD45C0";
+                        for (std::uint32_t offset = 0u; offset < 32u; offset += 4u)
+                            std::cerr << " " << psprecomp::hex32(
+                                word(0x08FD45C0u + offset));
+                        std::cerr << "\n[tow1-watchdog] clut08FF4400";
+                        for (std::uint32_t offset = 0u; offset < 16u; offset += 4u)
+                            std::cerr << " " << psprecomp::hex32(
+                                word(0x08FF4400u + offset));
+                        std::cerr << "\n" << std::flush;
+                        std::cerr << "[tow1-watchdog] sub084A0000";
+                        for (std::uint32_t offset = 0u; offset < 0x238u; offset += 4u)
+                            std::cerr << " " << psprecomp::hex32(
+                                word(0x084A0000u + offset));
+                        std::cerr << "\n" << std::flush;
+                        const std::uint32_t texbuf = word(0x084A0208u);
+                        const std::uint32_t texaddr_word = word(0x084A020Cu);
+                        const std::uint32_t clut_word = word(0x084A0220u);
+                        const std::uint32_t tex = (texaddr_word & 0x00FFFFF0u) |
+                            (((texbuf & 0x00FFFFFFu) << 8u) & 0x0F000000u);
+                        const std::uint32_t clut = (clut_word & 0x00FFFFFFu) | 0x08000000u;
+                        std::cerr << "[tow1-watchdog] logo tex_word="
+                                  << psprecomp::hex32(texaddr_word)
+                                  << " tex=" << psprecomp::hex32(tex)
+                                  << " tex0=" << psprecomp::hex32(word(tex))
+                                  << " tex4=" << psprecomp::hex32(word(tex + 4u))
+                                  << " clut_word=" << psprecomp::hex32(clut_word)
+                                  << " clut=" << psprecomp::hex32(clut)
+                                  << " clut0=" << psprecomp::hex32(word(clut))
+                                  << " prim238=" << psprecomp::hex32(word(0x084A0238u))
+                                  << "\n" << std::flush;
                     }
                     std::cerr.flush();
                     std::exit(0);
