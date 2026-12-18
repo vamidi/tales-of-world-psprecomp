@@ -5706,6 +5706,28 @@ void character_alloc_trace(psprecomp::Runtime &runtime,
     }
 }
 
+// Diagnostic for the SceLibsndp notify stub at 0x08AE9C38 (jump target of
+// FUN_0026b348).  The stub is a no-op in the image; log the handle it receives
+// so the real operation can be identified.
+void sndp_stub_trace(psprecomp::Runtime &runtime, psprecomp::AllegrexContext &ctx) {
+    static std::uint32_t logs = 0u;
+    const std::uint32_t handle = ctx.gpr[4];
+    const std::uint32_t value = ctx.gpr[5];
+    std::uint32_t at_handle = 0u;
+    if (handle != 0u && runtime.memory().contains(handle, 8u)) {
+        at_handle = runtime.memory().load32(handle);
+    }
+    if (logs++ < 96u) {
+        std::cerr << "[tow2-sndp] stub ra=" << psprecomp::hex32(ctx.gpr[31])
+                  << " a0=" << psprecomp::hex32(handle)
+                  << " [a0]=" << psprecomp::hex32(at_handle)
+                  << " a1=" << psprecomp::hex32(value)
+                  << " uid=" << g_scheduler.current_uid
+                  << " t_us=" << g_scheduler.now_us << "\n";
+    }
+    ctx.set_gpr(2, 0u);
+}
+
 void register_overrides(psprecomp::Runtime &runtime) {
     if (std::getenv("PSPRECOMP_TOW2_INPUT_GET_DIAG") != nullptr) {
         runtime.register_function(0x08A61D94u, &input_get_trace,
@@ -5736,6 +5758,10 @@ void register_overrides(psprecomp::Runtime &runtime) {
     if (std::getenv("PSPRECOMP_TOW2_TRACE_ASSET_START") != nullptr) {
         runtime.register_function(0x08A5FA28u, &asset_start_trace,
                                   "tow2_asset_start_trace");
+    }
+    if (std::getenv("PSPRECOMP_TOW2_SNDP_STUB_DIAG") != nullptr) {
+        runtime.register_function(0x08AE9C38u, &sndp_stub_trace,
+                                  "tow2_sndp_stub_trace");
     }
 }
 
