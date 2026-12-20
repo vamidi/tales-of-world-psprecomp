@@ -2,6 +2,7 @@
 // in tow1_window.cpp; this file only owns the window, its message loop and the
 // keyboard->pad mapping.
 #include "tow1_presenter.hpp"
+#include "tow1_env.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -170,7 +171,7 @@ void window_thread() {
 } // namespace
 
 bool start() {
-    if (const char *scale = std::getenv("PSPRECOMP_TOW1_SCALE"); scale != nullptr) {
+    if (const char *scale = env_value("PSPRECOMP_TOW1_SCALE"); scale != nullptr) {
         const int value = std::atoi(scale);
         if (value >= 1 && value <= 8) {
 #if defined(_WIN32)

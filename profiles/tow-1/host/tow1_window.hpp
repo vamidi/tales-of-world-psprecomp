@@ -15,6 +15,10 @@ void window_present(const psprecomp::GuestMemory &memory, std::uint32_t address,
 void window_arm_post_osk_capture(const char *path);
 
 // Schedules a button mask relative to the current present count.
+void window_schedule_present_input(std::uint32_t mask, std::uint32_t delay_frames,
+                                   std::uint32_t hold_frames);
+
+// Same scheduler, named for the post-OSK input feature that uses it.
 void window_schedule_post_osk_input(std::uint32_t mask, std::uint32_t delay_frames,
                                     std::uint32_t hold_frames);
 void window_mark_post_osk();

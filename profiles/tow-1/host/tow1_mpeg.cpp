@@ -1,4 +1,5 @@
 #include "tow1_mpeg.hpp"
+#include "tow1_env.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -145,7 +146,7 @@ bool MpegPlayer::open(const std::string &path, std::string &error) {
     // threads off the other cores avoids the presenter/framebuffer race.  The
     // env override remains for experiments.
     impl_->codec->thread_count = 1;
-    if (const char *threads = std::getenv("PSPRECOMP_TOW1_MPEG_THREADS");
+    if (const char *threads = env_value("PSPRECOMP_TOW1_MPEG_THREADS");
         threads != nullptr && *threads != '\0') {
         const long value = std::strtol(threads, nullptr, 0);
         if (value >= 1 && value <= 8) {
@@ -193,7 +194,7 @@ bool MpegPlayer::decode_next(std::vector<std::uint8_t> &rgba, int &width, int &h
     if (!is_open() || impl_->skip_requested) return false;
 
     static const bool time_diag =
-        std::getenv("PSPRECOMP_TOW1_MPEG_TIME_DIAG") != nullptr;
+        env_present("PSPRECOMP_TOW1_MPEG_TIME_DIAG");
     const auto entry = std::chrono::steady_clock::now();
 
     bool have_packet = impl_->pending_packet;

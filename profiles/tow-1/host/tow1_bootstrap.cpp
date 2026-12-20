@@ -1,7 +1,26 @@
+// Shared profile bootstrap for the Windows and Switch ToW1 executables.
+// Loads the guest EBOOT ELF at 0x08804000, relocates it, reserves the module
+// stack, registers generated AOT functions + HLE handlers + overrides, then
+// enters the runtime event loop and reports shutdown state.
+//
+// Diagnostics live below as pre-dispatch/pre-chained hooks gated by
+// environment variables, all read through tow1_env.hpp:
+//   PSPRECOMP_TOW1_WATCHDOG_SECONDS     dump thread state after N seconds
+//   PSPRECOMP_TOW1_FORCE_TOWN_AT_PRESENT invoke the Town task after OSK at N
+//   PSPRECOMP_TOW1_REQUEST_TASK_AT_PRESENT / _INDEX
+//                                       set the guest task-request slot at N
+//   PSPRECOMP_TOW1_PC_TRACE             log selected title/movie PC hits
+//   PSPRECOMP_TOW1_FORCE_TITLE_NODE     title node visibility probe hook
+//   PSPRECOMP_TOW1_TRANSITION_DUMP      dump title transition state at exit
+// The title node force and transition dump live in the title screen feature;
+// the post-OSK town/task probes live in the field/town feature module.
 #include "tow1_bootstrap.hpp"
 #include "psprecomp/common.hpp"
 #include "psprecomp/elf32.hpp"
 #include "psprecomp/runtime.hpp"
+#include "tow1_env.hpp"
+#include "features/tow1_field_town.hpp"
+#include "features/tow1_title_screen.hpp"
 #include "tow1_hle.h"
 #include "tow1_audio.hpp"
 #include "tow1_ge.hpp"
@@ -46,78 +65,6 @@ void watchdog_entry(void *) {
 
 psprecomp::Runtime *g_runtime_for_exit_report = nullptr;
 
-// Diagnostic: force the game's Town task once, from a safe dispatch boundary.
-// Town task table entry: name "Town" -> FUN_08828570.  The task normally opens
-// the Ailily town menu and returns a mode code.  We save the interrupted guest
-// context and restore it when the task returns to the sentinel address.
-psprecomp::AllegrexContext g_force_saved_context;
-bool g_force_active = false;
-bool g_force_used = false;
-std::uint32_t g_force_target_present = 0u;
-constexpr std::uint32_t kForceReturnSentinel = 0x08804000u;
-
-std::uint32_t g_request_target_present = 0u;
-std::uint32_t g_request_task_index = 1u;
-bool g_request_used = false;
-
-void request_task_pre_dispatch(psprecomp::Runtime &runtime, psprecomp::AllegrexContext &ctx,
-                               std::uint32_t, std::int32_t) {
-    if (g_request_used ||
-        window_post_osk_present_count() < g_request_target_present) return;
-    g_request_used = true;
-    const psprecomp::AllegrexContext saved = ctx;
-    psprecomp::AllegrexContext call = ctx;
-    call.pc = 0x088062A0u;   // task-request setter: next request = a0
-    call.gpr[4] = g_request_task_index;
-    call.gpr[29] = ctx.gpr[29] - 0x2000u;
-    call.gpr[31] = kForceReturnSentinel;
-    unsigned steps = 0u;
-    while (call.pc != kForceReturnSentinel && steps < 32u) {
-        if (!runtime.invoke_isolated_aot(call.pc, call)) break;
-        ++steps;
-    }
-    ctx = saved;
-    std::cerr << "[tow1-request-task] index=" << g_request_task_index
-              << " at present=" << window_post_osk_present_count()
-              << " end_pc=" << psprecomp::hex32(call.pc)
-              << " steps=" << steps << "\n";
-}
-
-void force_town_pre_dispatch(psprecomp::Runtime &runtime, psprecomp::AllegrexContext &ctx,
-                             std::uint32_t, std::int32_t) {
-    if (!g_force_used && !g_force_active &&
-        window_post_osk_armed() &&
-        window_post_osk_present_count() >= g_force_target_present) {
-        g_force_saved_context = ctx;
-        g_force_active = true;
-        g_force_used = true;
-        psprecomp::AllegrexContext town = ctx;
-        town.pc = 0x08828570u;
-        town.gpr[29] = ctx.gpr[29] - 0x2000u;
-        town.gpr[31] = kForceReturnSentinel;
-        town.gpr[4] = 0u;
-        // The town menu confirms with Circle; holding it makes the traced
-        // FUN_08a55858 loop return index 0 (Guild).
-        window_set_override_buttons(0x2000u);
-        std::cerr << "[tow1-force-town] invoking Town task at present="
-                  << window_post_osk_present_count() << "\n";
-        unsigned steps = 0u;
-        while (town.pc != kForceReturnSentinel && steps < 1000000u) {
-            if (!runtime.invoke_isolated_aot(town.pc, town)) {
-                std::cerr << "[tow1-force-town] stopped at non-entry PC "
-                          << psprecomp::hex32(town.pc) << " after " << steps << "\n";
-                break;
-            }
-            ++steps;
-        }
-        window_set_override_buttons(0u);
-        std::cerr << "[tow1-force-town] Town task loop end pc="
-                  << psprecomp::hex32(town.pc) << " steps=" << steps << "\n";
-        ctx = g_force_saved_context;
-        g_force_active = false;
-    }
-}
-
 void trace_pc(std::uint32_t before) {
     struct Entry {
         const char *name;
@@ -155,26 +102,13 @@ void trace_pre_dispatch(psprecomp::Runtime &, psprecomp::AllegrexContext &,
     trace_pc(before);
 }
 
-void force_title_node(psprecomp::Runtime &runtime) {
-    auto &memory = runtime.memory();
-    if (!memory.contains(0x08D42228u, 4u)) return;
-    const std::uint32_t obj1 = memory.load32(0x08D42228u);
-    if (obj1 == 0u || !memory.contains(obj1 + 60u, 4u)) return;
-    const std::uint32_t sentinel = memory.load32(obj1 + 60u);
-    if (sentinel == 0u || !memory.contains(sentinel, 4u)) return;
-    const std::uint32_t node = memory.load32(sentinel);
-    if (node == 0u || node == sentinel || !memory.contains(node + 8u, 4u)) return;
-    const std::uint32_t element = memory.load32(node + 8u);
-    if (element == 0u || !memory.contains(element + 48u, 4u)) return;
-    const std::uint32_t vis = memory.load32(element + 48u);
-    if (vis != 0u && memory.contains(vis + 4u, 1u)) memory.store8(vis + 4u, 1u);
-}
-
 void trace_pre_chained(psprecomp::Runtime &runtime, psprecomp::AllegrexContext &,
                        std::uint32_t target, std::uint32_t) {
+    // The title node force is owned by the title screen feature; this trace
+    // hook only forwards the title renderer entry point to it.
     if (target == 0x08B0C484u &&
-        std::getenv("PSPRECOMP_TOW1_FORCE_TITLE_NODE") != nullptr) {
-        force_title_node(runtime);
+        tow1::env_present("PSPRECOMP_TOW1_FORCE_TITLE_NODE")) {
+        features::title_screen::TitleScreenFeature::force_title_node(runtime);
     }
     trace_pc(target);
 }
@@ -217,7 +151,7 @@ int run(const std::filesystem::path &executable,
         runtime.set_game_root(game_root);
 
         if (const char *watchdog_text =
-                std::getenv("PSPRECOMP_TOW1_WATCHDOG_SECONDS");
+                tow1::env_value("PSPRECOMP_TOW1_WATCHDOG_SECONDS");
             watchdog_text != nullptr && *watchdog_text != '\0') {
             const unsigned long long seconds =
                 std::strtoull(watchdog_text, nullptr, 0);
@@ -385,33 +319,11 @@ int run(const std::filesystem::path &executable,
                   << "Functions:  " << runtime.function_count() << "\n"
                   << "Dispatch cap: " << max_dispatches << std::endl;
 
-        if (const char *force_text =
-                std::getenv("PSPRECOMP_TOW1_FORCE_TOWN_AT_PRESENT");
-            force_text != nullptr && *force_text != '\0') {
-            g_force_target_present = static_cast<std::uint32_t>(
-                std::strtoul(force_text, nullptr, 0));
-            psprecomp::set_runtime_pre_dispatch_hook(&force_town_pre_dispatch);
-            std::cerr << "[tow1-force-town] armed at post-OSK present="
-                      << g_force_target_present << "\n";
-        }
-        if (const char *request_text =
-                std::getenv("PSPRECOMP_TOW1_REQUEST_TASK_AT_PRESENT");
-            request_text != nullptr && *request_text != '\0') {
-            g_request_target_present = static_cast<std::uint32_t>(
-                std::strtoul(request_text, nullptr, 0));
-            if (const char *index_text =
-                    std::getenv("PSPRECOMP_TOW1_REQUEST_TASK_INDEX");
-                index_text != nullptr && *index_text != '\0') {
-                g_request_task_index = static_cast<std::uint32_t>(
-                    std::strtoul(index_text, nullptr, 0));
-            }
-            psprecomp::set_runtime_pre_dispatch_hook(&request_task_pre_dispatch);
-            std::cerr << "[tow1-request-task] armed index="
-                      << g_request_task_index << " at present="
-                      << g_request_target_present << "\n";
-        }
-        if (std::getenv("PSPRECOMP_TOW1_PC_TRACE") != nullptr ||
-            std::getenv("PSPRECOMP_TOW1_FORCE_TITLE_NODE") != nullptr) {
+        // Field/town task probes (FORCE_TOWN_AT_PRESENT, REQUEST_TASK_*) are
+        // armed by the field/town feature at this bootstrap boundary.
+        features::field_town::FieldTownFeature::instance().arm_bootstrap_hooks(runtime);
+        if (tow1::env_present("PSPRECOMP_TOW1_PC_TRACE") ||
+            tow1::env_present("PSPRECOMP_TOW1_FORCE_TITLE_NODE")) {
             psprecomp::set_runtime_pre_dispatch_hook(&trace_pre_dispatch);
             psprecomp::set_runtime_pre_chained_call_hook(&trace_pre_chained);
             std::cerr << "[tow1-trace] armed\n";
@@ -422,51 +334,9 @@ int run(const std::filesystem::path &executable,
         ge_shutdown();
 
         psprecomp::report_counted_pcs();
-        if (std::getenv("PSPRECOMP_TOW1_TRANSITION_DUMP") != nullptr) {
-            const auto &memory = runtime.memory();
-            const auto dump = [&memory](std::uint32_t from, std::uint32_t to) {
-                for (std::uint32_t at = from; at < to; at += 16u) {
-                    std::cerr << "[transition] " << psprecomp::hex32(at) << ":";
-                    for (std::uint32_t offset = 0; offset < 16u; offset += 4u)
-                        std::cerr << " " << psprecomp::hex32(memory.load32(at + offset));
-                    std::cerr << "\n";
-                }
-            };
-            dump(0x08D42224u, 0x08D422A4u);
-            const std::uint32_t queue = memory.load32(0x08D42224u);
-            std::cerr << "[transition] queue=" << psprecomp::hex32(queue) << "\n";
-            if (memory.contains(queue, 0x80u))
-                dump(queue, queue + 0x80u);
-            std::cerr << "[transition] title GE list:\n";
-            dump(0x08E0F740u, 0x08E0F940u);
-            std::cerr << "[transition] title texture:\n";
-            dump(0x08FD45C0u, 0x08FD4640u);
-            std::cerr << "[transition] ppt texture object buffer:\n";
-            dump(0x08EA0700u, 0x08EA0780u);
-            std::cerr << "[transition] title sprite object:\n";
-            dump(0x08E97600u, 0x08E97700u);
-            dump(0x08E98160u, 0x08E98260u);
-            dump(0x09FEF900u, 0x09FEFA00u);
-            dump(0x08BAE750u, 0x08BAE7D0u);
-            std::cerr << "[transition] title clut:\n";
-            dump(0x08FF4400u, 0x08FF4480u);
-            std::cerr << "[transition] gzip title.arc candidates:";
-            for (std::uint32_t at = 0x08000000u; at < 0x0A000000u; at += 4u) {
-                if (memory.load32(at) == 0x08088B1Fu)
-                    std::cerr << " " << psprecomp::hex32(at);
-            }
-            std::cerr << "\n[transition] title archive buffer:\n";
-            dump(0x09C60000u, 0x09C60400u);
-            std::cerr << "[transition] BNG filename candidates:";
-            for (std::uint32_t at = 0x08000000u; at < 0x0A000000u; at += 4u) {
-                if (memory.load32(at) == 0x5F474E42u &&
-                    memory.load32(at + 4u) == 0x5F726F66u &&
-                    memory.load32(at + 8u) == 0x2E707370u &&
-                    memory.load32(at + 12u) == 0x00747070u)
-                    std::cerr << " " << psprecomp::hex32(at);
-            }
-            std::cerr << "\n";
-        }
+        // Title transition dump (title task/GE/texture/archive state) is owned
+        // by the title feature and only runs when TRANSITION_DUMP is set.
+        features::title_screen::TitleScreenFeature::dump_transition_state(runtime);
         report_threads();
         std::cout << "Runtime stopped: " << runtime.stop_reason() << "\n";
         runtime.report_hle_histogram();

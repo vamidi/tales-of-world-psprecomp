@@ -68,6 +68,73 @@ The Switch target reuses the same AOT corpus and HLE; only the presenter
 (libnx framebuffer), input (`PadState`) and font (FreeType) are platform
 specific. Logs land in `sdmc:/switch/tow1/logs/`.
 
+## Host refactor: getenv_s and feature modules (2026-12-20)
+
+- Every environment lookup in the tow-1 host now goes through
+  `host/tow1_env.hpp`: `env_value()` copies the value via `getenv_s` into a
+  thread-local 8-slot ring and `env_present()` preserves the old
+  `!= nullptr` presence check. Only the non-MSVC (devkitPro/newlib Switch)
+  path keeps a plain `getenv` fallback because Annex K `getenv_s` is absent
+  there. The shared framework `src/` and `tools/` still read their own
+  `getenv` calls; they were left untouched because they are shared with tow-2.
+- Game-flow and core subsystems now live as separate modules under
+  `host/features/`:
+  - `tow1_title_screen.{hpp,cpp}` - title PPT asset/loader diagnostics
+    (`PPT_DIAG`, `PPT_UPLOAD`, `PPT_SOLID`, `PPT_SUBOBJ`, `PPT_SWAP`,
+    `PPT_INIT`, `PPT_SELF`), the title-node visibility force
+    (`FORCE_TITLE_NODE`), the shared `TITLE_GE` diagnostic gate used by the
+    GE files, and the shutdown `TRANSITION_DUMP` title state dump.
+  - `tow1_intro_movie.{hpp,cpp}` - PSMF/ATRAC host decoders, guest
+    ringbuffer/AU model, every `sceMpeg` import, movie-path `sceDmacMemcpy`,
+    2:2 pulldown pacing, `AvcDecodeStop` pending-frame teardown, host-side
+    `SKIP_MOVIE`/pad skip and movie diagnostics.
+  - `tow1_pad_input.{hpp,cpp}` - deterministic `PAD_SCRIPT` events, the
+    `PRESS_START`/`PRESS_START_ONLY`/`TITLE_READY_US`/`MENU_BUTTON` title
+    auto sequence, and the `POST_OSK_BUTTON`/`POST_OSK_INPUT_*` input
+    schedules (including `AUTO_STOP_AFTER_OSK`/`_AT_POST_OSK_PRESENT`).
+  - `tow1_character_creation.{hpp,cpp}` - non-interactive OSK dialog state
+    machine (default name "Radiant"), post-OSK handoff callbacks, and the
+    `sceUtilityGetSystemParamInt/String` queries used during name entry.
+  - `tow1_field_town.{hpp,cpp}` - `FORCE_TOWN_AT_PRESENT`, the task-request
+    setter probe (`REQUEST_TASK_AT_PRESENT/_INDEX`), `AUTO_GUILD` town-menu
+    color detection/Circle scheduling and `SCENE_DIAG` task/scene logging.
+    Bootstrap arms the task probes; `tow1_window.cpp` only forwards frames.
+  - `tow1_scheduler.{hpp,cpp}` - thread records, ready/delay queues, thread
+    lifecycle HLE, UtilsForUser clocks, the vblank SleepSema tick, and the
+    explicit scheduler callback seam.
+  - `tow1_kernel_objects.{hpp,cpp}` - partitions, fixed pools, semaphores,
+    mutexes, event flags, mailboxes, callbacks, SysMem/ThreadMan
+    kernel-object imports and volatile memory, behind scheduler callbacks.
+  - `tow1_io.{hpp,cpp}` - IoFileMgr guest files, the raw 2048-byte-sector
+    UMD disc device, directory handles, ModuleMgr records/id queries and the
+    sceUmdUser always-ready stubs; `.pmf` opens notify the movie feature.
+  - `tow1_font.{hpp,cpp}` - all sceLibFont imports backed by the host glyph
+    rasterizer (SceFontInfo/character data/glyph image blending/styles).
+  - `tow1_audio_common.{hpp,cpp}` - shared host audio start, rate and
+    queue-aware pacing helper for the three audio modules.
+  - `tow1_audio_sce.{hpp,cpp}` - sceAudio eight-channel ports, blocking
+    pacing, channel volumes, buffer forwarding hook to SAS.
+  - `tow1_audio_sas.{hpp,cpp}` - sceSasCore VAG/ADSR/noise synth, planar/
+    stereo rendering, host submission suppression when forwarded via sceAudio.
+  - `tow1_audio_atrac3plus.{hpp,cpp}` - sceAtrac3plus resident AT3/RIFF
+    streams, decode/sample/loop queries and release.
+  - `tow1_ge_hle.{hpp,cpp}` - sceGe_user list enqueue/sync/EDRAM and
+    sceDisplay framebuffer/vblank/vcount imports, GE list diagnostics and the
+    vblank accounting state; `tow1_ge.cpp` and `ge/ge_renderer.cpp` stay as
+    the list executor/rasterizer layers.
+- Each feature exposes a class with private state while keeping the `.hpp`
+  interface / `.cpp` implementation split; `tow1_hle.cpp` is now a 700-line
+  composition root that owns one instance of each feature, wires explicit
+  callbacks and registers the remaining core imports. Title/runtime hooks use
+  static adapter entries because the runtime stores plain function pointers.
+- Each feature header documents its guest memory map, properties, functions
+  and environment switches in-code; `tow1_hle.cpp`, `tow1_bootstrap.cpp`,
+  `tow1_ge.cpp` and `tow1_window.cpp` gained layout/convention comments.
+- Verified: `Tow1Native` builds (`BUILD OK`); a 200k-dispatch headless smoke
+  run decodes the opening movie (`decoded_frames=3 avc_calls=8`) and reaches
+  the same dispatch-limit stop at `0x08B1AE98`; a 1M-dispatch
+  `SKIP_MOVIE=1` run reaches the movie/title handoff without a guest fault.
+
 Last verified result:
 
 - `Tow1Native` builds (`BUILD OK`).

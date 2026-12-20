@@ -33,7 +33,8 @@ void make_directory(const char *path) {
 
 // The desktop diagnostics are all environment variables.  A homebrew launch has
 // no environment, so read KEY=VALUE lines from tow1.cfg and publish them with
-// setenv -- the rest of the host keeps using std::getenv unchanged.
+// setenv -- the rest of the host reads them through tow1_env.hpp (getenv_s on
+// MSVC, plain getenv fallback on newlib).
 void load_config(const char *path) {
     std::FILE *file = std::fopen(path, "r");
     if (file == nullptr) return;

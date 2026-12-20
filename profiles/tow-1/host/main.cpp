@@ -1,4 +1,5 @@
 #include "tow1_bootstrap.hpp"
+#include "tow1_env.hpp"
 #include "psprecomp/common.hpp"
 
 #include <cstdlib>
@@ -8,6 +9,8 @@
 
 // Windows entry point.  Usage:
 //   Tow1Native [eboot] [game_root] [max_dispatches]
+// When no dispatch cap argument is given, PSPRECOMP_MAX_DISPATCHES overrides
+// the profile default (see tow1_bootstrap.cpp).
 int main(int argc, char **argv) {
     const std::filesystem::path executable = argc > 1
         ? std::filesystem::path(argv[1])
@@ -19,7 +22,7 @@ int main(int argc, char **argv) {
     try {
         max_dispatches = argc > 3
             ? tow1::parse_dispatches(argv[3])
-            : tow1::parse_dispatches(std::getenv("PSPRECOMP_MAX_DISPATCHES"));
+            : tow1::parse_dispatches(tow1::env_value("PSPRECOMP_MAX_DISPATCHES"));
     } catch (const std::exception &e) {
         std::cerr << "Tow1Native error: " << e.what() << "\n";
         return 1;

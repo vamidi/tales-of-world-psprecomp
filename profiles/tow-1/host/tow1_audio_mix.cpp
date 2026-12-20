@@ -2,6 +2,7 @@
 // the WAV verification dump and diagnostics.  The platform files only own the
 // device and its output thread.
 #include "tow1_audio.hpp"
+#include "tow1_env.hpp"
 
 #include <algorithm>
 #include <array>
@@ -50,7 +51,7 @@ std::uint64_t g_wav_frames = 0;
 std::uint64_t g_wav_header_frames = 0;
 
 bool env_enabled(const char *name) {
-    const char *value = std::getenv(name);
+    const char *value = env_value(name);
     return value != nullptr && *value != '\0' && std::strcmp(value, "0") != 0;
 }
 
@@ -141,7 +142,7 @@ void mixer_init(int sample_rate) {
     g_wav_header_frames = 0;
     g_diag = env_enabled("PSPRECOMP_TOW1_AUDIO_DIAG");
 
-    const char *dump = std::getenv("PSPRECOMP_TOW1_AUDIO_DUMP");
+    const char *dump = env_value("PSPRECOMP_TOW1_AUDIO_DUMP");
     g_wav_path.clear();
     if (dump != nullptr && *dump != '\0') {
         g_wav_path = dump;

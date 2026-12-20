@@ -1,4 +1,6 @@
 ﻿#include "tow1_ge.hpp"
+#include "features/tow1_title_screen.hpp"
+#include "tow1_env.hpp"
 #include "tow1_window.hpp"
 #include "ge/ge_renderer.hpp"
 
@@ -14,6 +16,29 @@
 #include <string>
 #include <vector>
 
+// Platform-neutral GE display-list executor for ToW1.
+//
+// `ge_enqueue`/`ge_enqueue_head` take a guest GE display list (a0 = list
+// address, a1 = stall address) from sceGe_user; a non-zero stall defers the
+// list in g_pending_ge_lists until `ge_sync` (sceGeListSync) or `ge_draw_sync`
+// (sceGeDrawSync) executes it, then `run_list` walks the 32-bit command words,
+// keeps the 256-entry command register array (GE register number = opcode),
+// decodes vertex/index/offset addresses and forwards PRIM commands to the
+// `vcs::render_ge_primitive` rasterizer. `ge_set_framebuffer` (from
+// sceDisplaySetFrameBuf) flushes pending lists and presents the framebuffer.
+//
+// Environment knobs:
+//   PSPRECOMP_GE_STATS=1            log per-list command/prim/pixel totals
+//   PSPRECOMP_TOW1_GE_SUBLIST_TRACE log CALL/JUMP sublist targets and heads
+//   PSPRECOMP_TOW1_GE_DISABLE=1     skip executing GE lists entirely
+//   PSPRECOMP_TOW1_GE_DISABLE_UNTIL_PRESENT=N  same until post-OSK present N
+//   PSPRECOMP_TOW1_GE_COMMAND_LIMIT=N command cap per list (default 100000)
+//   PSPRECOMP_TOW1_GE_BAD_LIST_DUMP dump lists that exceed that cap
+//   PSPRECOMP_TOW1_GE_STALL_DIAG=1  log list/stall metadata
+//   PSPRECOMP_TOW1_GE_TIME_DIAG=1   log avg/last host milliseconds per 30 lists
+//   PSPRECOMP_TOW1_GE_POST_OSK_DIAG=1 trace enqueue/sync/draw-sync after OSK
+//   PSPRECOMP_TOW1_TITLE_GE=1       title-frame list/prim diagnostics (gated
+//                                   through the title screen feature)
 namespace tow1 {
 namespace {
 
@@ -71,7 +96,7 @@ std::uint64_t g_commands_executed{};
 std::uint64_t g_lists_executed{};
 
 bool ge_stats() {
-    static const bool enabled = std::getenv("PSPRECOMP_GE_STATS") != nullptr;
+    static const bool enabled = env_present("PSPRECOMP_GE_STATS");
     return enabled;
 }
 
@@ -94,7 +119,7 @@ bool ge_word_nonzero(psprecomp::GuestMemory &memory, std::uint32_t address) {
 
 void trace_sublist(psprecomp::GuestMemory &memory, const char *kind,
                    std::uint32_t list, std::uint32_t target) {
-    if (std::getenv("PSPRECOMP_TOW1_GE_SUBLIST_TRACE") == nullptr) return;
+    if (!env_present("PSPRECOMP_TOW1_GE_SUBLIST_TRACE")) return;
     static std::uint32_t calls = 0u;
     if (calls++ >= 24u) return;
     std::cerr << "[tow1-ge-sub] " << kind
@@ -122,8 +147,8 @@ void trace_sublist(psprecomp::GuestMemory &memory, const char *kind,
 }
 
 bool ge_frame_disabled() {
-    if (std::getenv("PSPRECOMP_TOW1_GE_DISABLE") != nullptr) return true;
-    if (const char *text = std::getenv("PSPRECOMP_TOW1_GE_DISABLE_UNTIL_PRESENT");
+    if (env_present("PSPRECOMP_TOW1_GE_DISABLE")) return true;
+    if (const char *text = env_value("PSPRECOMP_TOW1_GE_DISABLE_UNTIL_PRESENT");
         text != nullptr && *text != '\0') {
         const std::uint32_t limit = static_cast<std::uint32_t>(
             std::strtoul(text, nullptr, 0));
@@ -135,7 +160,7 @@ bool ge_frame_disabled() {
 bool run_list(psprecomp::Runtime &runtime, std::uint32_t list, std::uint32_t stall) {
     if (ge_frame_disabled()) return true;
     auto &memory = runtime.memory();
-    if (std::getenv("PSPRECOMP_TOW1_GE_SUBLIST_TRACE") != nullptr) {
+    if (env_present("PSPRECOMP_TOW1_GE_SUBLIST_TRACE")) {
         static bool saw_nonzero = false;
         if (!saw_nonzero && ge_word_nonzero(memory, 0x084A0000u)) {
             saw_nonzero = true;
@@ -179,7 +204,7 @@ bool run_list(psprecomp::Runtime &runtime, std::uint32_t list, std::uint32_t sta
     }
 
     static const std::uint32_t command_limit = [] {
-        const char *text = std::getenv("PSPRECOMP_TOW1_GE_COMMAND_LIMIT");
+        const char *text = env_value("PSPRECOMP_TOW1_GE_COMMAND_LIMIT");
         return text != nullptr ? static_cast<std::uint32_t>(
             std::strtoul(text, nullptr, 0)) : 100000u;
     }();
@@ -213,7 +238,7 @@ bool run_list(psprecomp::Runtime &runtime, std::uint32_t list, std::uint32_t sta
             vcs::GeRenderStats stats{};
             std::string error;
             ++g_prim_count;
-            if (std::getenv("PSPRECOMP_TOW1_TITLE_GE") != nullptr &&
+            if (features::title_screen::TitleScreenFeature::ge_diagnostic_enabled() &&
                 window_post_osk_present_count() > 3600u) {
                 const std::uint32_t present = window_post_osk_present_count();
                 static std::uint32_t last_title_present = 0u;
@@ -263,7 +288,7 @@ bool run_list(psprecomp::Runtime &runtime, std::uint32_t list, std::uint32_t sta
                 }
             }
             const bool title_prim_log =
-                std::getenv("PSPRECOMP_TOW1_TITLE_GE") != nullptr &&
+                features::title_screen::TitleScreenFeature::ge_diagnostic_enabled() &&
                 window_post_osk_present_count() > 3600u;
             const bool rendered = vcs::render_ge_primitive(memory, g_ge.commands, g_ge.transform,
                                           g_ge.vertex_address, g_ge.index_address,
@@ -394,7 +419,7 @@ bool run_list(psprecomp::Runtime &runtime, std::uint32_t list, std::uint32_t sta
 
     std::cerr << "[tow1-ge] list " << psprecomp::hex32(start)
               << " exceeded the command limit\n";
-    if (std::getenv("PSPRECOMP_TOW1_GE_BAD_LIST_DUMP") != nullptr) {
+    if (env_present("PSPRECOMP_TOW1_GE_BAD_LIST_DUMP")) {
         static std::uint32_t dumped = 0u;
         if (dumped < 8u) {
             ++dumped;
@@ -430,7 +455,7 @@ void ge_reset() {
 
 void trace_ge_list_meta(psprecomp::GuestMemory &memory, std::uint32_t list,
                         std::uint32_t stall) {
-    if (std::getenv("PSPRECOMP_TOW1_GE_STALL_DIAG") == nullptr) return;
+    if (!env_present("PSPRECOMP_TOW1_GE_STALL_DIAG")) return;
     static std::uint32_t logged = 0u;
     if (logged++ >= 24u) return;
     std::cerr << "[tow1-ge-meta] list=" << psprecomp::hex32(list)
@@ -456,26 +481,9 @@ void trace_ge_list_meta(psprecomp::GuestMemory &memory, std::uint32_t list,
     std::cerr << "\n";
 }
 
-void force_title_node_visible(psprecomp::Runtime &runtime) {
-    if (std::getenv("PSPRECOMP_TOW1_FORCE_TITLE_NODE") == nullptr ||
-        window_post_osk_present_count() <= 3600u) return;
-    auto &memory = runtime.memory();
-    if (!memory.contains(0x08D42228u, 4u)) return;
-    const std::uint32_t obj1 = memory.load32(0x08D42228u);
-    if (obj1 == 0u || !memory.contains(obj1 + 60u, 4u)) return;
-    const std::uint32_t sentinel = memory.load32(obj1 + 60u);
-    if (sentinel == 0u || !memory.contains(sentinel, 4u)) return;
-    const std::uint32_t node = memory.load32(sentinel);
-    if (node == 0u || node == sentinel || !memory.contains(node + 8u, 4u)) return;
-    const std::uint32_t element = memory.load32(node + 8u);
-    if (element == 0u || !memory.contains(element + 48u, 4u)) return;
-    const std::uint32_t vis = memory.load32(element + 48u);
-    if (vis != 0u && memory.contains(vis + 4u, 1u)) memory.store8(vis + 4u, 1u);
-}
-
 void execute_ge_list(psprecomp::Runtime &runtime, std::uint32_t list,
                      std::uint32_t stall) {
-    force_title_node_visible(runtime);
+    features::title_screen::TitleScreenFeature::force_title_node_visible(runtime);
     const std::uint64_t prims_before = g_prim_count;
     const std::uint64_t pixels_before = g_pixels_written;
     const std::uint64_t triangles_before = g_triangles;
@@ -484,7 +492,7 @@ void execute_ge_list(psprecomp::Runtime &runtime, std::uint32_t list,
     // targets (the Switch build, or an emulator running it) this separates
     // "the game logic is slow" from "the GE pixel loop is slow".
     static const bool time_diag =
-        std::getenv("PSPRECOMP_TOW1_GE_TIME_DIAG") != nullptr;
+        env_present("PSPRECOMP_TOW1_GE_TIME_DIAG");
     static std::uint64_t timed_lists = 0u;
     static double timed_ms = 0.0;
     const auto started = std::chrono::steady_clock::now();

@@ -17,8 +17,12 @@ public:
     MpegPlayer(const MpegPlayer &) = delete;
     MpegPlayer &operator=(const MpegPlayer &) = delete;
 
+    // Opens the H.264 video stream at `path` through FFmpeg; fills `error`
+    // with the FFmpeg message when opening or codec setup fails.
     bool open(const std::string &path, std::string &error);
+    // Releases the FFmpeg contexts and resets decoded_frames() to 0.
     void close();
+    // True while the container/codec are open.
     [[nodiscard]] bool is_open() const;
 
     // Decodes the next video frame into tightly packed RGBA8 (alpha 255).
@@ -27,6 +31,7 @@ public:
     // Drop the rest of the stream; the next decode_next() reports EOF.
     void skip_to_end();
 
+    // Number of frames returned by decode_next() since the last open().
     [[nodiscard]] std::uint64_t decoded_frames() const;
 
 private:

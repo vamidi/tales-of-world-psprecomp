@@ -15,6 +15,20 @@ endif()
 set(TOW1_COMMON_SOURCES
     host/tow1_bootstrap.cpp
     host/tow1_hle.cpp
+    host/features/tow1_pad_input.cpp
+    host/features/tow1_intro_movie.cpp
+    host/features/tow1_title_screen.cpp
+    host/features/tow1_character_creation.cpp
+    host/features/tow1_field_town.cpp
+    host/features/tow1_audio_common.cpp
+    host/features/tow1_audio_sce.cpp
+    host/features/tow1_audio_sas.cpp
+    host/features/tow1_audio_atrac3plus.cpp
+    host/features/tow1_scheduler.cpp
+    host/features/tow1_kernel_objects.cpp
+    host/features/tow1_io.cpp
+    host/features/tow1_font.cpp
+    host/features/tow1_ge_hle.cpp
     host/tow1_mpeg.cpp
     host/tow1_atrac.cpp
     host/tow1_atrac_stream.cpp
