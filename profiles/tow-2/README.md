@@ -41,7 +41,7 @@ profiles/tow-2/
   generated/       AOT C++ corpus (checked in once generated)
   host/            Profile HLE, bootstrap, renderer/audio/input
   host/kernel/     Kernel classes: memory partitions, scheduler, kernel objects
-  host/features/   Per-feature modules: title screen, intro movie, pad input
+  host/features/   Per-feature modules: title, movie, pad input, character creation
   scripts/         build, play and corpus-generation entry points
   game/            Local EBOOT/ISO (git-ignored)
   analysis/        Local analyzer output (git-ignored)

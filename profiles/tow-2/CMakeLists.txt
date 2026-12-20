@@ -30,6 +30,7 @@ set(TOW2_HOST_SOURCES
     host/features/tow2_pad_input.cpp
     host/features/tow2_intro_movie.cpp
     host/features/tow2_title_screen.cpp
+    host/features/tow2_character_creation.cpp
     host/tow2_audio_mix.cpp
     host/tow2_mpeg.cpp
     host/tow2_atrac.cpp

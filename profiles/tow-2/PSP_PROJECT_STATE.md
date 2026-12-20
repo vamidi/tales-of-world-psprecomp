@@ -119,6 +119,22 @@ Last verified result:
   objects, IoFileMgr/VFS/EZBIND, tracing/diagnostic hooks, and the GE host
   renderer layer.
 
+## Character-creation feature extracted (2026-12-20)
+
+- Added `host/features/tow2_character_creation.{hpp,cpp}` with
+  `CharacterCreationFeature` owning the charmake state and override handlers:
+  - raw archive-read completion flag (`note_archive_read`, threshold 2 MB),
+  - wait-pump override at 0x08A703D8 and loading-bit completion model at
+    wait object+3168,
+  - character allocation capture at 0x08A76974 (25520-byte object),
+  - optional wait-state/sound/open traces at 0x08A6FEC0/0x08A4ADF8/0x08A599C0.
+- `tow2_hle.cpp` delegates the read-completion flag, override registration and
+  field-control character-object lookup to the feature class; the old
+  `g_charmake_archive_loaded` / `g_character_object` globals and free functions
+  were removed.
+- Verified: `Tow2Native` builds and the 300k-dispatch smoke run still stops at
+  the dispatch limit with the expected moved diagnostics.
+
 ## AOT coverage audit — nothing left to recompile (2026-12-13)
 
 Checked whether any guest function is still missing from the corpus before

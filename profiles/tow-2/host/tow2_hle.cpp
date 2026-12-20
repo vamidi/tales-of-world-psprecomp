@@ -3,6 +3,7 @@
 #include "features/tow2_pad_input.hpp"
 #include "features/tow2_intro_movie.hpp"
 #include "features/tow2_title_screen.hpp"
+#include "features/tow2_character_creation.hpp"
 #include "tow2_isolated_aot.hpp"
 #include "kernel/tow2_kernel_objects.hpp"
 #include "kernel/tow2_memory_partitions.hpp"
@@ -61,8 +62,8 @@
 //   * display/boot HLE (framebuffer selection, vblank waits, input, GE list
 //     enqueue/sync stubs forwarded to tow2_ge.cpp),
 //   * the remaining game-specific diagnostics and reverse-engineering models
-//     that have not been moved into a feature module yet (character creation
-//     wait/model, field scene/actor models, skit pacing, tracing hooks).
+//     that have not been moved into a feature module yet (field scene/actor
+//     models, skit pacing, tracing hooks).
 //
 // Dedicated feature modules live under host/features/ (each exposes a class
 // with private state; the core owns one instance of each):
@@ -72,6 +73,8 @@
 //                                 ringbuffer/AU model, movie diagnostics.
 //   tow2_pad_input.{hpp,cpp}      deterministic pad/analog scripts and the
 //                                 periodic "press Start to begin" helper.
+//   tow2_character_creation.{hpp,cpp} charmake archive flag, wait pump model,
+//                                 character allocation capture and traces.
 // Shared helpers: tow2_env.hpp (getenv_s wrapper), tow2_isolated_aot.*
 // (synchronous isolated guest calls used by probes/models). Kernel subsystem
 // classes live under host/kernel/.
@@ -603,15 +606,6 @@ std::uint32_t g_watched_container = 0u;
 std::uint32_t g_last_container_state = 0xFFFFFFFFu;
 std::uint32_t g_state_prev_pc = 0u;
 std::uint64_t g_present_count = 0u;
-// Character-creation feature state (still in the HLE core for now):
-// g_charmake_archive_loaded is set when the guest's raw charmake archive read
-// (>= 2 MB sector read) finishes; charmake_wait_pump uses it to clear the
-// loading bit at wait_object+3168 so setup continues.
-bool g_charmake_archive_loaded = false;
-// The 25520-byte character object allocated by the charmake confirm
-// (captured in character_alloc_trace); the field actor model attaches it as
-// the movement actor for the player.
-std::uint32_t g_character_object = 0u;
 
 // Host services owned by this HLE core. They have no static mutable globals of
 // their own; all feature state lives inside these instances and is configured
@@ -619,6 +613,7 @@ std::uint32_t g_character_object = 0u;
 features::pad_input::PadInputFeature g_pad_input;
 features::intro_movie::IntroMovieFeature g_intro_movie;
 features::title_screen::TitleScreenFeature g_title_screen(g_scheduler, g_partitions);
+features::character_creation::CharacterCreationFeature g_character_creation(g_scheduler);
 
 constexpr std::uint32_t kIsolatedReturnSentinel = 0xDEADBEEFu;
 void inspect_ezbind_archive(const std::filesystem::path &host_path,
@@ -2080,7 +2075,7 @@ std::int32_t read_host_file(psprecomp::Runtime &runtime, std::int32_t fd,
                   << "\" t_us=" << g_scheduler.now_us()
                   << " ra=" << psprecomp::hex32(caller_ra)
                   << " uid=" << g_scheduler.current_uid() << "\n";
-        if (got >= 2000000u) g_charmake_archive_loaded = true;
+        g_character_creation.note_archive_read(got);
         g_title_screen.note_title_archive_loaded(
             buffer, static_cast<std::uint32_t>(got));
         if (runtime.memory().contains(buffer + 0x160u, 16u) &&
@@ -3317,152 +3312,6 @@ void dump_at_present(psprecomp::Runtime &runtime) {
     all_done = !pending;
 }
 
-// Trace the charmake setup wait loop: 0x08A703D8 is the pump/sleep and
-// 0x08A6FEC0 is the load-state query. Both are chained-direct targets, so
-// they are overridden here rather than observed through the dispatch hooks.
-void charmake_wait_pump(psprecomp::Runtime &runtime,
-                        psprecomp::AllegrexContext &ctx) {
-    static std::uint64_t seen = 0u;
-    const std::uint32_t ra = ctx.gpr[31];
-    // This pump is the game's per-frame sleep, so a time-gated log floods the
-    // console for hours of emulated time. Keep the first few and then sample.
-    if (seen++ < 5u || (g_scheduler.now_us() >= 10000000u && seen % 2000000u == 0u)) {
-        std::cerr << "[tow2-wait] pump ra=" << psprecomp::hex32(ra)
-                  << " a0=" << psprecomp::hex32(ctx.gpr[4])
-                  << " uid=" << g_scheduler.current_uid()
-                  << " t_us=" << g_scheduler.now_us() << "\n";
-    }
-    auto view = runtime.memory().aot_fast_view();
-    recomp_unit_0310_entry(runtime, ctx, 42u, view);
-    // Modeled charmake completion: the wait loop at 0x089FB488 pumps with
-    // s0 = the wait object and polls [s0+3168]. Once the 2.8 MB archive read
-    // has landed, clear the loading bit so the setup can continue.
-    const bool completion_enabled =
-        !tow2::env_present("PSPRECOMP_TOW2_CHARMAKE_WAIT") ||
-        tow2::env_present("PSPRECOMP_TOW2_CHARMAKE_COMPLETE");
-    if (completion_enabled && ra == 0x089FB498u &&
-        g_charmake_archive_loaded) {
-        const std::uint32_t object = ctx.gpr[16];
-        if (object != 0u && runtime.memory().contains(object + 3168u, 4u)) {
-            const std::uint32_t word =
-                runtime.memory().load32(object + 3168u);
-            if ((word & 1u) != 0u) {
-                runtime.memory().store32(object + 3168u, word & ~1u);
-                std::cerr << "[tow2-charmake] cleared loading flag obj="
-                          << psprecomp::hex32(object)
-                          << " word=" << psprecomp::hex32(word)
-                          << " -> " << psprecomp::hex32(word & ~1u)
-                          << " t_us=" << g_scheduler.now_us() << "\n";
-            }
-        }
-    }
-    if (tow2::env_present("PSPRECOMP_TOW2_MENU_DIAG") &&
-        ra == 0x089F5F50u) {
-        static std::uint32_t last_buttons = 0xFFFFFFFFu;
-        std::uint32_t buttons = 0u;
-        if (runtime.memory().contains(0x08D4F6DCu, 4u))
-            buttons = runtime.memory().load32(0x08D4F6DCu);
-        if (buttons != last_buttons) {
-            const std::uint32_t object = ctx.gpr[16];
-            std::uint32_t fields[6]{};
-            if (object != 0u &&
-                runtime.memory().contains(object, 0x40u)) {
-                for (std::uint32_t index = 0u; index < 6u; ++index)
-                    fields[index] =
-                        runtime.memory().load32(object + index * 4u);
-            }
-            std::uint32_t cursor = 0u;
-            if (object != 0u &&
-                runtime.memory().contains(object + 0x6394u, 4u))
-                cursor = runtime.memory().load32(object + 0x6394u);
-            std::cerr << "[tow2-menu] buttons="
-                      << psprecomp::hex32(buttons)
-                      << " obj=" << psprecomp::hex32(object)
-                      << " f0=" << psprecomp::hex32(fields[0])
-                      << " f1=" << psprecomp::hex32(fields[1])
-                      << " f2=" << psprecomp::hex32(fields[2])
-                      << " f3=" << psprecomp::hex32(fields[3])
-                      << " f4=" << psprecomp::hex32(fields[4])
-                      << " f5=" << psprecomp::hex32(fields[5])
-                      << " +6394=" << psprecomp::hex32(cursor)
-                      << " gpr19=" << psprecomp::hex32(ctx.gpr[19])
-                      << " gpr20=" << psprecomp::hex32(ctx.gpr[20])
-                      << " t_us=" << g_scheduler.now_us() << "\n";
-            last_buttons = buttons;
-        }
-    }
-    if (tow2::env_present("PSPRECOMP_TOW2_CHARMAKE_WAIT_TRACE") &&
-        ra == 0x089F5F50u) {
-        static std::uint32_t last_state = 0xFFFFFFFFu;
-        const std::uint32_t manager = ctx.gpr[20];
-        std::uint32_t state = 0u;
-        if (manager != 0u &&
-            runtime.memory().contains(manager + 0x1Cu, 4u))
-            state = runtime.memory().load32(manager + 0x1Cu);
-        if (state != last_state) {
-            std::uint32_t pad = 0u;
-            if (runtime.memory().contains(0x08D4F6D0u, 4u))
-                pad = runtime.memory().load32(0x08D4F6D0u);
-            std::cerr << "[tow2-ui] mgr=" << psprecomp::hex32(manager)
-                      << " +1C=" << psprecomp::hex32(state)
-                      << " pad=" << psprecomp::hex32(pad)
-                      << " t_us=" << g_scheduler.now_us() << "\n";
-            last_state = state;
-        }
-    }
-}
-
-void charmake_wait_state(psprecomp::Runtime &runtime,
-                         psprecomp::AllegrexContext &ctx) {
-    auto view = runtime.memory().aot_fast_view();
-    recomp_unit_0309_entry(runtime, ctx, 400u, view);
-    static std::uint64_t seen = 0u;
-    const std::uint32_t ra = ctx.gpr[31];
-    if (seen++ < 5u || g_scheduler.now_us() >= 10000000u) {
-        std::cerr << "[tow2-wait] state ra=" << psprecomp::hex32(ra)
-                  << " v0=" << psprecomp::hex32(ctx.gpr[2])
-                  << " t_us=" << g_scheduler.now_us() << "\n";
-    }
-}
-
-void charmake_sound_trace(psprecomp::Runtime &runtime,
-                          psprecomp::AllegrexContext &ctx) {
-    std::cerr << "[tow2-wait] sound ra=" << psprecomp::hex32(ctx.gpr[31])
-              << " a0=" << psprecomp::hex32(ctx.gpr[4])
-              << " a1=" << psprecomp::hex32(ctx.gpr[5])
-              << " t_us=" << g_scheduler.now_us() << "\n";
-    auto view = runtime.memory().aot_fast_view();
-    recomp_unit_0291_entry(runtime, ctx, 158u, view);
-    std::cerr << "[tow2-wait] sound-ret v0=" << psprecomp::hex32(ctx.gpr[2])
-              << " t_us=" << g_scheduler.now_us() << "\n";
-}
-
-void charmake_open_trace(psprecomp::Runtime &runtime,
-                         psprecomp::AllegrexContext &ctx) {
-    std::cerr << "[tow2-wait] open ra=" << psprecomp::hex32(ctx.gpr[31])
-              << " a0=" << psprecomp::hex32(ctx.gpr[4])
-              << " a1=" << psprecomp::hex32(ctx.gpr[5])
-              << " a2=" << psprecomp::hex32(ctx.gpr[6])
-              << " t_us=" << g_scheduler.now_us() << "\n";
-    auto view = runtime.memory().aot_fast_view();
-    recomp_unit_0298_entry(runtime, ctx, 455u, view);
-    std::cerr << "[tow2-wait] open-ret v0=" << psprecomp::hex32(ctx.gpr[2])
-              << " t_us=" << g_scheduler.now_us() << "\n";
-}
-
-// Capture the charmake confirm's 25520-byte character allocation.
-void character_alloc_trace(psprecomp::Runtime &runtime,
-                           psprecomp::AllegrexContext &ctx) {
-    const std::uint32_t size = ctx.gpr[4];
-    auto view = runtime.memory().aot_fast_view();
-    recomp_unit_0313_entry(runtime, ctx, 86u, view);
-    if (size == 25520u) {
-        g_character_object = ctx.gpr[2];
-        std::cerr << "[tow2-charmake] character object="
-                  << psprecomp::hex32(g_character_object) << "\n";
-    }
-}
-
 // Diagnostic for the SceLibsndp notify stub at 0x08AE9C38 (jump target of
 // FUN_0026b348).  The stub is a no-op in the image; log the handle it receives
 // so the real operation can be identified.
@@ -3489,24 +3338,7 @@ void register_overrides(psprecomp::Runtime &runtime) {
     // Scripted pad/analog input and the opt-in menu button-state trace.
     g_pad_input.register_overrides(runtime,
                                             [] { return g_scheduler.now_us(); });
-    if (tow2::env_present("PSPRECOMP_TOW2_FIELD_CONTROL")) {
-        runtime.register_function(0x08A76974u, &character_alloc_trace,
-                                  "tow2_character_alloc_trace");
-    }
-    if (!tow2::env_present("PSPRECOMP_TOW2_CHARMAKE_WAIT") ||
-        tow2::env_present("PSPRECOMP_TOW2_CHARMAKE_COMPLETE") ||
-        tow2::env_present("PSPRECOMP_TOW2_CHARMAKE_WAIT_TRACE")) {
-        runtime.register_function(0x08A703D8u, &charmake_wait_pump,
-                                  "tow2_charmake_wait_pump");
-    }
-    if (tow2::env_present("PSPRECOMP_TOW2_CHARMAKE_WAIT_TRACE")) {
-        runtime.register_function(0x08A6FEC0u, &charmake_wait_state,
-                                  "tow2_charmake_wait_state");
-        runtime.register_function(0x08A4ADF8u, &charmake_sound_trace,
-                                  "tow2_charmake_sound_trace");
-        runtime.register_function(0x08A599C0u, &charmake_open_trace,
-                                  "tow2_charmake_open_trace");
-    }
+    g_character_creation.register_overrides(runtime);
     if (tow2::env_present("PSPRECOMP_TOW2_SKIP_INVALID_FREE")) {
         runtime.register_function(0x08A7680Cu, &free_guard,
                                   "tow2_free_guard");
@@ -4300,12 +4132,12 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
                         // 25520-byte character object; use it as the movement
                         // actor once captured.
                         constexpr std::uint32_t kListBuffer = 0x09F80000u;
-                        if (g_character_object != 0u &&
+                        if (g_character_creation.character_object() != 0u &&
                             memory.contains(kListBuffer, 4u) &&
-                            memory.contains(g_character_object + 0xA0u, 4u)) {
-                            memory.store32(kListBuffer, g_character_object);
+                            memory.contains(g_character_creation.character_object() + 0xA0u, 4u)) {
+                            memory.store32(kListBuffer, g_character_creation.character_object());
                             memory.store32(0x08DA0964u, kListBuffer);
-                            memory.store32(g_character_object + 0xA0u, 0x80u);
+                            memory.store32(g_character_creation.character_object() + 0xA0u, 0x80u);
                         } else {
                             memory.store32(0x08DA0964u, 0x08F37000u);
                             memory.store32(player + 0xA0u, 0x80u);
