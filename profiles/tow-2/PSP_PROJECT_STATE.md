@@ -95,6 +95,11 @@ Last verified result:
   kernel objects, I/O/VFS/EZBIND, fonts, audio HLE and the remaining game
   models; its top comment now documents the layout and guest-state
   conventions.
+- Each feature module exposes a class with private state
+  (`TitleScreenFeature`, `IntroMovieFeature`, `PadInputFeature`) while keeping
+  the `.hpp` interface / `.cpp` implementation split; the HLE core owns one
+  instance of each and only the raw-function-pointer overrides use a small
+  documented static adapter.
 - Each new module documents its guest memory map, properties, functions and
   environment switches in-code.
 - Verified: `Tow2Native` builds cleanly; a 300k-dispatch smoke run reaches

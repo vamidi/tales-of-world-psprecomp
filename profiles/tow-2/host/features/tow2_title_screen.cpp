@@ -29,20 +29,6 @@ constexpr std::uint32_t kThreadReturnPc = 0x00000000u;
 // isolated dispatcher stops when the callee returns.
 constexpr std::uint32_t kIsolatedReturnSentinel = 0xDEADBEEFu;
 
-// Title object pointer recorded at the movie handoff (0x08D14F10).
-std::uint32_t g_title_object = 0u;
-
-// Raw title.arc image buffer captured by read_host_file() when the guest
-// reads a large sector-addressed archive; used only by mount diagnostics.
-std::uint32_t g_title_arc_buffer = 0u;
-std::uint32_t g_title_arc_bytes = 0u;
-
-// UID of the title mount thread, or -1 before it is created.
-std::int32_t g_mount_thread_uid = -1;
-
-// Host bridge installed by register_hle().
-KernelBridge g_bridge{};
-
 // Run one isolated guest routine through the shared helper.
 bool isolated(psprecomp::Runtime &runtime, psprecomp::AllegrexContext &ctx,
               std::uint32_t entry, int max_steps, const char *tag) {
@@ -50,26 +36,34 @@ bool isolated(psprecomp::Runtime &runtime, psprecomp::AllegrexContext &ctx,
                             max_steps, tag);
 }
 
+} // namespace
+
+TitleScreenFeature *TitleScreenFeature::s_active_ = nullptr;
+
 // Create and immediately start a guest thread through the scheduler bridge.
 // Returns the created uid (positive) or the negative guest error code.
-std::int32_t spawn_thread(psprecomp::Runtime &runtime, std::uint32_t entry,
-                          std::uint32_t priority, std::uint32_t stack_size) {
-    if (g_bridge.create_thread == nullptr) return -1;
+std::int32_t TitleScreenFeature::spawn_thread(psprecomp::Runtime &runtime,
+                                              std::uint32_t entry,
+                                              std::uint32_t priority,
+                                              std::uint32_t stack_size) {
+    if (bridge_.create_thread == nullptr) return -1;
     const std::int32_t uid =
-        g_bridge.create_thread(runtime, entry, priority, stack_size);
-    if (uid > 0 && g_bridge.start_thread != nullptr)
-        g_bridge.start_thread(runtime, uid);
+        bridge_.create_thread(runtime, entry, priority, stack_size);
+    if (uid > 0 && bridge_.start_thread != nullptr)
+        bridge_.start_thread(runtime, uid);
     return uid;
 }
 
 // Entry for 0x0F000000: the title creator thread. It passes the active scene
 // object (or the recorded title object as fallback) to guest routine
 // 0x0896FEC4 and returns through the thread trampoline.
-void title_creator_thread_entry(psprecomp::Runtime &runtime,
-                                psprecomp::AllegrexContext &ctx) {
+void TitleScreenFeature::title_creator_thread_entry(
+    psprecomp::Runtime &runtime, psprecomp::AllegrexContext &ctx) {
+    const std::uint32_t fallback =
+        s_active_ != nullptr ? s_active_->title_object_ : 0u;
     const std::uint32_t scene =
         runtime.memory().contains(0x08D14F2Cu, 4u)
-            ? runtime.memory().load32(0x08D14F2Cu) : g_title_object;
+            ? runtime.memory().load32(0x08D14F2Cu) : fallback;
     ctx.gpr[4] = scene;
     ctx.gpr[5] = 0u;
     ctx.gpr[6] = 0u;
@@ -80,8 +74,8 @@ void title_creator_thread_entry(psprecomp::Runtime &runtime,
 
 // Entry for 0x0F000001: the title state thread. Reads the state manager from
 // 0x08D14F54 and enters guest routine 0x08813874(manager, 0).
-void title_state_thread_entry(psprecomp::Runtime &runtime,
-                              psprecomp::AllegrexContext &ctx) {
+void TitleScreenFeature::title_state_thread_entry(
+    psprecomp::Runtime &runtime, psprecomp::AllegrexContext &ctx) {
     const std::uint32_t manager =
         runtime.memory().contains(0x08D14F54u, 4u)
             ? runtime.memory().load32(0x08D14F54u) : 0u;
@@ -94,11 +88,13 @@ void title_state_thread_entry(psprecomp::Runtime &runtime,
 
 // Entry for 0x0F000002: calls the title object's creator method
 // 0x08A4B168(title_object, 5).
-void title_thread_creator_entry(psprecomp::Runtime &,
-                                psprecomp::AllegrexContext &ctx) {
+void TitleScreenFeature::title_thread_creator_entry(
+    psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
+    const std::uint32_t title_object =
+        s_active_ != nullptr ? s_active_->title_object_ : 0u;
     std::cerr << "[tow2-title] direct title creator object="
-              << psprecomp::hex32(g_title_object) << "\n";
-    ctx.gpr[4] = g_title_object;
+              << psprecomp::hex32(title_object) << "\n";
+    ctx.gpr[4] = title_object;
     ctx.gpr[5] = 5u;
     ctx.gpr[31] = kThreadReturnPc;
     ctx.pc = 0x08A4B168u;
@@ -106,8 +102,8 @@ void title_thread_creator_entry(psprecomp::Runtime &,
 
 // Entry for 0x0F000003: runs the title state machine with mode 1 at
 // 0x08813F00(0, 1) and logs the scene state before entering.
-void title_state2_thread_entry(psprecomp::Runtime &runtime,
-                               psprecomp::AllegrexContext &ctx) {
+void TitleScreenFeature::title_state2_thread_entry(
+    psprecomp::Runtime &runtime, psprecomp::AllegrexContext &ctx) {
     log_scene_state(runtime, "state2");
     std::cerr << "[tow2-title] state2 mode=1\n";
     ctx.gpr[4] = 0u;
@@ -120,7 +116,8 @@ void title_state2_thread_entry(psprecomp::Runtime &runtime,
 // renderer calls it with a null GE context and would fault on real hardware
 // state that the host GE stub does not set up; returning v0=0 lets the title
 // frame loop continue while the actual rasterizer is exercised elsewhere.
-void ge_draw_stub(psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
+void TitleScreenFeature::ge_draw_stub(psprecomp::Runtime &,
+                                      psprecomp::AllegrexContext &ctx) {
     static bool logged = false;
     if (!logged) {
         logged = true;
@@ -130,30 +127,30 @@ void ge_draw_stub(psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
     ctx.pc = ctx.gpr[31];
 }
 
-} // namespace
-
-void register_hle(psprecomp::Runtime &runtime, const KernelBridge &bridge) {
-    g_bridge = bridge;
+void TitleScreenFeature::register_hle(psprecomp::Runtime &runtime,
+                                      const KernelBridge &bridge) {
+    bridge_ = bridge;
+    s_active_ = this;
     if (!tow2::env_present("PSPRECOMP_TOW2_TITLE_TRIGGER")) return;
 
     // The four title threads are only reachable when the title trigger model
     // is enabled; register their native entry points first.
-    runtime.register_function(kTitleCreatorThread, &title_creator_thread_entry,
+    runtime.register_function(kTitleCreatorThread, &TitleScreenFeature::title_creator_thread_entry,
                               "tow2_title_creator_thread");
-    runtime.register_function(kTitleStateThread, &title_state_thread_entry,
+    runtime.register_function(kTitleStateThread, &TitleScreenFeature::title_state_thread_entry,
                               "tow2_title_state_thread");
-    runtime.register_function(kTitleThreadCreator, &title_thread_creator_entry,
+    runtime.register_function(kTitleThreadCreator, &TitleScreenFeature::title_thread_creator_entry,
                               "tow2_title_thread_creator");
-    runtime.register_function(kTitleState2Thread, &title_state2_thread_entry,
+    runtime.register_function(kTitleState2Thread, &TitleScreenFeature::title_state2_thread_entry,
                               "tow2_title_state2_thread");
     if (tow2::env_present("PSPRECOMP_TOW2_GE_DRAW_STUB")) {
-        runtime.register_function(0x08A76ED8u, &ge_draw_stub,
+        runtime.register_function(0x08A76ED8u, &TitleScreenFeature::ge_draw_stub,
                                   "tow2_ge_draw_stub");
     }
 }
 
-void on_sound_thread_deleted(psprecomp::Runtime &runtime,
-                             psprecomp::AllegrexContext &ctx) {
+void TitleScreenFeature::on_sound_thread_deleted(
+    psprecomp::Runtime &runtime, psprecomp::AllegrexContext &ctx) {
     if (!tow2::env_present("PSPRECOMP_TOW2_TITLE_TRIGGER")) return;
 
     // The title object is published at 0x08D14F10 when the opening movie
@@ -161,7 +158,7 @@ void on_sound_thread_deleted(psprecomp::Runtime &runtime,
     const std::uint32_t title_object =
         runtime.memory().contains(0x08D14F10u, 4u)
             ? runtime.memory().load32(0x08D14F10u) : 0u;
-    g_title_object = title_object;
+    title_object_ = title_object;
     const std::uint32_t scene_object =
         runtime.memory().contains(0x08D14F2Cu, 4u)
             ? runtime.memory().load32(0x08D14F2Cu) : 0u;
@@ -303,14 +300,14 @@ void on_sound_thread_deleted(psprecomp::Runtime &runtime,
     }
     if (title_object != 0u) {
         if (tow2::env_present("PSPRECOMP_TOW2_GE_DRAW_STUB")) {
-            runtime.register_function(0x08A76ED8u, &ge_draw_stub,
+            runtime.register_function(0x08A76ED8u, &TitleScreenFeature::ge_draw_stub,
                                       "tow2_ge_draw_stub_trigger");
         }
         // Seed a zeroed GE context for the title's first draw. The scratch
         // block is carved from the partition arena (hle callback) and its
         // pointer stored at 0x08D03100 when the descriptor area exists.
-        if (g_bridge.seed_ge_context != nullptr)
-            g_bridge.seed_ge_context(runtime);
+        if (bridge_.seed_ge_context != nullptr)
+            bridge_.seed_ge_context(runtime);
 
         // Run the title load routine 0x08A4B0FC(title_object).
         psprecomp::AllegrexContext load_ctx = ctx;
@@ -359,14 +356,14 @@ void on_sound_thread_deleted(psprecomp::Runtime &runtime,
             if (mount_uid > 0) {
                 std::cerr << "[tow2-title] mount thread uid=" << mount_uid
                           << "\n";
-                g_mount_thread_uid = mount_uid;
+                mount_thread_uid_ = mount_uid;
                 if (tow2::env_present("PSPRECOMP_TOW2_DRIVE_CONTAINER") &&
-                    g_bridge.arm_container_drive_probe != nullptr) {
-                    g_bridge.arm_container_drive_probe();
+                    bridge_.arm_container_drive_probe != nullptr) {
+                    bridge_.arm_container_drive_probe();
                 }
                 if (tow2::env_present("PSPRECOMP_TOW2_HOLD_USER_MAIN") &&
-                    g_bridge.hold_user_main != nullptr) {
-                    g_bridge.hold_user_main(runtime);
+                    bridge_.hold_user_main != nullptr) {
+                    bridge_.hold_user_main(runtime);
                 }
             } else {
                 std::cerr << "[tow2-title] mount thread create failed="
@@ -467,7 +464,7 @@ void on_sound_thread_deleted(psprecomp::Runtime &runtime,
     }
 }
 
-void scan_title_pointers(psprecomp::Runtime &runtime) {
+void TitleScreenFeature::scan_title_pointers(psprecomp::Runtime &runtime) {
     // Relocated pointers to the three title asset-name strings live in the
     // image; log where they are so the asset lookup path can be traced.
     constexpr std::uint32_t kTitleArcString = 0x08C239B0u;
@@ -498,32 +495,33 @@ void scan_title_pointers(psprecomp::Runtime &runtime) {
     }
 }
 
-std::uint32_t title_object() {
-    return g_title_object;
+std::uint32_t TitleScreenFeature::title_object() const {
+    return title_object_;
 }
 
-void note_title_archive_loaded(std::uint32_t buffer, std::uint32_t bytes) {
-    g_title_arc_buffer = buffer;
-    g_title_arc_bytes = bytes;
+void TitleScreenFeature::note_title_archive_loaded(std::uint32_t buffer,
+                                                    std::uint32_t bytes) {
+    title_archive_buffer_ = buffer;
+    title_archive_bytes_ = bytes;
 }
 
-std::uint32_t title_archive_buffer() {
-    return g_title_arc_buffer;
+std::uint32_t TitleScreenFeature::title_archive_buffer() const {
+    return title_archive_buffer_;
 }
 
-std::uint32_t title_archive_bytes() {
-    return g_title_arc_bytes;
+std::uint32_t TitleScreenFeature::title_archive_bytes() const {
+    return title_archive_bytes_;
 }
 
-std::int32_t mount_thread_uid() {
-    return g_mount_thread_uid;
+std::int32_t TitleScreenFeature::mount_thread_uid() const {
+    return mount_thread_uid_;
 }
 
-void set_mount_thread_uid(std::int32_t uid) {
-    g_mount_thread_uid = uid;
+void TitleScreenFeature::set_mount_thread_uid(std::int32_t uid) {
+    mount_thread_uid_ = uid;
 }
 
-void log_scene_state(psprecomp::Runtime &runtime, const char *tag) {
+void TitleScreenFeature::log_scene_state(psprecomp::Runtime &runtime, const char *tag) {
     // Active scene pointer at 0x08D14F2C; its id is a u16 at +4.
     const std::uint32_t scene =
         runtime.memory().contains(0x08D14F2Cu, 4u)

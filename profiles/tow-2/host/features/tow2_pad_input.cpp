@@ -1,6 +1,6 @@
 // Deterministic controller input and the "press Start to begin" feature.
 //
-// This file owns every way the host can synthesize pad input:
+// PadInputFeature owns every way the host can synthesize pad input:
 //   * PSPRECOMP_TOW2_PAD_SCRIPT  - timed button script
 //   * PSPRECOMP_TOW2_PRESS_START - periodic Start+Cross auto-press
 //   * PSPRECOMP_TOW2_PAD_ANALOG  - timed analog-stick script
@@ -21,27 +21,90 @@
 #include <cstdlib>
 #include <cstdint>
 #include <iostream>
-#include <vector>
 
 namespace tow2::features::pad_input {
-namespace {
 
-// Set by register_overrides(); used by the registered function pointer because
-// Runtime::register_function only accepts non-capturing callables.
-std::uint64_t (*g_now_us)() = nullptr;
+PadInputFeature *PadInputFeature::s_active_ = nullptr;
 
-std::uint64_t scheduler_now_us() {
-    return g_now_us != nullptr ? g_now_us() : 0u;
+void PadInputFeature::ensure_pad_script_loaded(const char *script_text) {
+    if (pad_script_loaded_) return;
+    pad_script_loaded_ = true;
+    const char *cursor = script_text;
+    while (*cursor != '\0') {
+        while (*cursor == ',' || *cursor == ' ' || *cursor == '\n')
+            ++cursor;
+        if (*cursor == '\0') break;
+        char *end = nullptr;
+        const unsigned long long time_value =
+            std::strtoull(cursor, &end, 0);
+        if (end == cursor) break;
+        cursor = end;
+        if (*cursor != ':') break;
+        ++cursor;
+        const unsigned long long mask_value =
+            std::strtoull(cursor, &end, 0);
+        if (end == cursor) break;
+        cursor = end;
+        PadEvent event;
+        event.time_us = time_value;
+        event.mask = static_cast<std::uint32_t>(mask_value);
+        if (*cursor == ':') {
+            ++cursor;
+            const unsigned long long hold_value =
+                std::strtoull(cursor, &end, 0);
+            if (end != cursor && hold_value != 0u)
+                event.hold_us = hold_value;
+            cursor = end;
+        }
+        pad_events_.push_back(event);
+        while (*cursor != '\0' && *cursor != ',') ++cursor;
+    }
 }
 
-// Shared menu/field button-state getter override (0x08A61D94).
-//
-// The game calls its own helper (recomp_unit_0302_entry index 348) to read the
-// per-object cached button mask. This trace logs when that mask changes and,
-// on the field message window's confirm/start callbacks (0x08968E3C and
-// 0x08969234), prints the window state fields used by the dialogue/skit UI.
-void input_get_trace(psprecomp::Runtime &runtime,
-                     psprecomp::AllegrexContext &ctx) {
+void PadInputFeature::ensure_analog_script_loaded(const char *script_text) {
+    if (analog_script_loaded_) return;
+    analog_script_loaded_ = true;
+    const char *cursor = script_text;
+    while (*cursor != '\0') {
+        while (*cursor == ',' || *cursor == ' ' || *cursor == '\n')
+            ++cursor;
+        if (*cursor == '\0') break;
+        char *end = nullptr;
+        const unsigned long long time_value =
+            std::strtoull(cursor, &end, 0);
+        if (end == cursor) break;
+        cursor = end;
+        if (*cursor != ':') break;
+        ++cursor;
+        const unsigned long long lx_value =
+            std::strtoull(cursor, &end, 0);
+        if (end == cursor) break;
+        cursor = end;
+        if (*cursor != ':') break;
+        ++cursor;
+        const unsigned long long ly_value =
+            std::strtoull(cursor, &end, 0);
+        if (end == cursor) break;
+        cursor = end;
+        AnalogEvent event;
+        event.time_us = time_value;
+        event.lx = static_cast<std::uint32_t>(lx_value);
+        event.ly = static_cast<std::uint32_t>(ly_value);
+        if (*cursor == ':') {
+            ++cursor;
+            const unsigned long long hold_value =
+                std::strtoull(cursor, &end, 0);
+            if (end != cursor && hold_value != 0u)
+                event.hold_us = hold_value;
+            cursor = end;
+        }
+        analog_events_.push_back(event);
+        while (*cursor != '\0' && *cursor != ',') ++cursor;
+    }
+}
+
+void PadInputFeature::input_get_trace(psprecomp::Runtime &runtime,
+                                      psprecomp::AllegrexContext &ctx) {
     // Caller arguments: a0 = input manager object, a1 = pad index.
     const std::uint32_t manager = ctx.gpr[4];
     const std::uint32_t index = ctx.gpr[5];
@@ -52,15 +115,15 @@ void input_get_trace(psprecomp::Runtime &runtime,
     auto view = runtime.memory().aot_fast_view();
     recomp_unit_0302_entry(runtime, ctx, 348u, view);
 
-    static std::uint32_t last_mask = 0xFFFFFFFFu;
+    const std::uint64_t now_us = now_us_ != nullptr ? now_us_() : 0u;
     const std::uint32_t mask = ctx.gpr[2];
-    if (mask != last_mask) {
+    if (mask != last_input_mask_) {
         std::cerr << "[tow2-input-get] mgr=" << psprecomp::hex32(manager)
                   << " index=" << index
                   << " mask=" << psprecomp::hex32(mask)
                   << " ra=" << psprecomp::hex32(caller)
-                  << " t_us=" << scheduler_now_us() << "\n";
-        last_mask = mask;
+                  << " t_us=" << now_us << "\n";
+        last_input_mask_ = mask;
     }
 
     // Field message-window diagnostics: when the dialogue window receives
@@ -96,13 +159,16 @@ void input_get_trace(psprecomp::Runtime &runtime,
                   << " +328=" << psprecomp::hex32(fields[5])
                   << " +1796=" << psprecomp::hex32(fields[6])
                   << " +1953=" << psprecomp::hex32(fields[7] & 0xFFu)
-                  << " t_us=" << scheduler_now_us() << "\n";
+                  << " t_us=" << now_us << "\n";
     }
 }
 
-} // namespace
+void PadInputFeature::input_get_trace_entry(psprecomp::Runtime &runtime,
+                                             psprecomp::AllegrexContext &ctx) {
+    if (s_active_ != nullptr) s_active_->input_get_trace(runtime, ctx);
+}
 
-std::uint32_t injected_pad_mask(std::uint64_t now_us) {
+std::uint32_t PadInputFeature::injected_pad_mask(std::uint64_t now_us) {
     // Live input from the presenter (keyboard/gamepad) plus forced overrides.
     std::uint32_t buttons = window_buttons();
 
@@ -113,47 +179,8 @@ std::uint32_t injected_pad_mask(std::uint64_t now_us) {
     //   time_us <= now_us < time_us + hold_us.
     if (const char *script_text = tow2::env_value("PSPRECOMP_TOW2_PAD_SCRIPT");
         script_text != nullptr && *script_text != '\0') {
-        struct PadEvent {
-            std::uint64_t time_us{};   // guest time when the press starts
-            std::uint32_t mask{};      // PSP button bits to hold
-            std::uint64_t hold_us{250000u}; // how long the bits stay pressed
-        };
-        static bool loaded = false;
-        static std::vector<PadEvent> events;
-        if (!loaded) {
-            loaded = true;
-            const char *cursor = script_text;
-            while (*cursor != '\0') {
-                while (*cursor == ',' || *cursor == ' ' || *cursor == '\n')
-                    ++cursor;
-                if (*cursor == '\0') break;
-                char *end = nullptr;
-                const unsigned long long time_value =
-                    std::strtoull(cursor, &end, 0);
-                if (end == cursor) break;
-                cursor = end;
-                if (*cursor != ':') break;
-                ++cursor;
-                const unsigned long long mask_value =
-                    std::strtoull(cursor, &end, 0);
-                if (end == cursor) break;
-                cursor = end;
-                PadEvent event;
-                event.time_us = time_value;
-                event.mask = static_cast<std::uint32_t>(mask_value);
-                if (*cursor == ':') {
-                    ++cursor;
-                    const unsigned long long hold_value =
-                        std::strtoull(cursor, &end, 0);
-                    if (end != cursor && hold_value != 0u)
-                        event.hold_us = hold_value;
-                    cursor = end;
-                }
-                events.push_back(event);
-                while (*cursor != '\0' && *cursor != ',') ++cursor;
-            }
-        }
-        for (const PadEvent &event : events) {
+        ensure_pad_script_loaded(script_text);
+        for (const PadEvent &event : pad_events_) {
             if (now_us >= event.time_us &&
                 now_us < event.time_us + event.hold_us)
                 buttons |= event.mask;
@@ -170,7 +197,7 @@ std::uint32_t injected_pad_mask(std::uint64_t now_us) {
     return buttons;
 }
 
-std::uint32_t injected_analog(std::uint64_t now_us) {
+std::uint32_t PadInputFeature::injected_analog(std::uint64_t now_us) {
     // Default neutral left stick: LX = 0x80, LY = 0x80; right stick unused
     // (also 0x80 placeholder bytes, matching the guest's expectation).
     std::uint32_t value = 0x80808080u;
@@ -178,55 +205,8 @@ std::uint32_t injected_analog(std::uint64_t now_us) {
     // 0..255 (0x80 center, Y grows downward). Hold defaults to 250 ms.
     const char *script_text = tow2::env_value("PSPRECOMP_TOW2_PAD_ANALOG");
     if (script_text == nullptr || *script_text == '\0') return value;
-    struct AnalogEvent {
-        std::uint64_t time_us{}; // guest time when the deflection starts
-        std::uint32_t lx{0x80u}; // left stick X byte
-        std::uint32_t ly{0x80u}; // left stick Y byte
-        std::uint64_t hold_us{250000u};
-    };
-    static bool loaded = false;
-    static std::vector<AnalogEvent> events;
-    if (!loaded) {
-        loaded = true;
-        const char *cursor = script_text;
-        while (*cursor != '\0') {
-            while (*cursor == ',' || *cursor == ' ' || *cursor == '\n')
-                ++cursor;
-            if (*cursor == '\0') break;
-            char *end = nullptr;
-            const unsigned long long time_value =
-                std::strtoull(cursor, &end, 0);
-            if (end == cursor) break;
-            cursor = end;
-            if (*cursor != ':') break;
-            ++cursor;
-            const unsigned long long lx_value =
-                std::strtoull(cursor, &end, 0);
-            if (end == cursor) break;
-            cursor = end;
-            if (*cursor != ':') break;
-            ++cursor;
-            const unsigned long long ly_value =
-                std::strtoull(cursor, &end, 0);
-            if (end == cursor) break;
-            cursor = end;
-            AnalogEvent event;
-            event.time_us = time_value;
-            event.lx = static_cast<std::uint32_t>(lx_value);
-            event.ly = static_cast<std::uint32_t>(ly_value);
-            if (*cursor == ':') {
-                ++cursor;
-                const unsigned long long hold_value =
-                    std::strtoull(cursor, &end, 0);
-                if (end != cursor && hold_value != 0u)
-                    event.hold_us = hold_value;
-                cursor = end;
-            }
-            events.push_back(event);
-            while (*cursor != '\0' && *cursor != ',') ++cursor;
-        }
-    }
-    for (const AnalogEvent &event : events) {
+    ensure_analog_script_loaded(script_text);
+    for (const AnalogEvent &event : analog_events_) {
         if (now_us >= event.time_us &&
             now_us < event.time_us + event.hold_us) {
             value = (event.lx & 0xFFu) |
@@ -237,13 +217,15 @@ std::uint32_t injected_analog(std::uint64_t now_us) {
     return value;
 }
 
-void register_overrides(psprecomp::Runtime &runtime,
-                        std::uint64_t (*now_us)()) {
-    g_now_us = now_us;
+void PadInputFeature::register_overrides(psprecomp::Runtime &runtime,
+                                         std::uint64_t (*now_us)()) {
+    now_us_ = now_us;
     if (tow2::env_present("PSPRECOMP_TOW2_INPUT_GET_DIAG")) {
         // 0x08A61D94 is the game's shared menu button-state getter; replacing
         // it lets the trace observe the result without the HLE scheduler.
-        runtime.register_function(0x08A61D94u, &input_get_trace,
+        s_active_ = this;
+        runtime.register_function(0x08A61D94u,
+                                  &PadInputFeature::input_get_trace_entry,
                                   "tow2_input_get_trace");
     }
 }

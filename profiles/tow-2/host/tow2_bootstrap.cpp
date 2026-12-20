@@ -72,7 +72,7 @@ int run(const std::filesystem::path &executable,
         runtime.cpu().set_gpr(28, module->gp);
 
         if (tow2::env_present("PSPRECOMP_TOW2_SCAN_TITLE_PTR")) {
-            features::title_screen::scan_title_pointers(runtime);
+            features::title_screen::TitleScreenFeature::scan_title_pointers(runtime);
         }
 
         std::uint64_t image_end = 0u;

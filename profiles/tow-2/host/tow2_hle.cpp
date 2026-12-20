@@ -60,7 +60,8 @@
 //     that have not been moved into a feature module yet (character creation
 //     wait/model, field scene/actor models, skit pacing, tracing hooks).
 //
-// Dedicated feature modules live under host/features/:
+// Dedicated feature modules live under host/features/ (each exposes a class
+// with private state; the core owns one instance of each):
 //   tow2_title_screen.{hpp,cpp}   title-screen state, reserved thread entries,
 //                                 archive/mount probes, GE draw stub.
 //   tow2_intro_movie.{hpp,cpp}    opening-movie PSMF decode, sceMpeg HLE,
@@ -927,6 +928,13 @@ bool g_charmake_archive_loaded = false;
 // the movement actor for the player.
 std::uint32_t g_character_object = 0u;
 
+// Host services owned by this HLE core. They have no static mutable globals of
+// their own; all feature state lives inside these instances and is configured
+// in register_hle()/register_overrides() before the runtime starts.
+features::pad_input::PadInputFeature g_pad_input;
+features::intro_movie::IntroMovieFeature g_intro_movie;
+features::title_screen::TitleScreenFeature g_title_screen;
+
 constexpr std::uint32_t kIsolatedReturnSentinel = 0xDEADBEEFu;
 void inspect_ezbind_archive(const std::filesystem::path &host_path,
                             const std::string &psp_path);
@@ -1213,8 +1221,8 @@ void scene_caller_hook(psprecomp::Runtime &runtime,
                 const std::uint32_t manager = ctx.gpr[4];
                 std::cerr << "[tow2-mount] manager=" << psprecomp::hex32(manager)
                           << " guest_buffer="
-                          << psprecomp::hex32(features::title_screen::title_archive_buffer())
-                          << " bytes=" << features::title_screen::title_archive_bytes() << "\n";
+                          << psprecomp::hex32(g_title_screen.title_archive_buffer())
+                          << " bytes=" << g_title_screen.title_archive_bytes() << "\n";
                 if (manager != 0u &&
                     runtime.memory().contains(manager + 16u, 8u)) {
                     std::uint32_t node = runtime.memory().load32(manager + 16u);
@@ -1255,7 +1263,7 @@ void scene_caller_hook(psprecomp::Runtime &runtime,
             const std::uint32_t manager = ctx.gpr[4];
             std::cerr << "[tow2-arc] manager=" << psprecomp::hex32(manager)
                       << " guest_buffer="
-                      << psprecomp::hex32(features::title_screen::title_archive_buffer()) << "\n";
+                      << psprecomp::hex32(g_title_screen.title_archive_buffer()) << "\n";
             if (manager != 0u &&
                 runtime.memory().contains(manager + 16u, 8u)) {
                 std::uint32_t node = runtime.memory().load32(manager + 16u);
@@ -1892,7 +1900,7 @@ void signal_sleep_semaphore_for_vblank() {
     // title mount thread (priority 17) and re-entered it out of order.
     std::size_t best = 0;
     int best_priority = std::numeric_limits<int>::max();
-    const bool hold_main = features::title_screen::mount_thread_uid() >= 0 &&
+    const bool hold_main = g_title_screen.mount_thread_uid() >= 0 &&
         tow2::env_present("PSPRECOMP_TOW2_HOLD_MAIN_SEMA");
     for (std::size_t i = 0; i < semaphore->second.waiters.size(); ++i) {
         const auto thread =
@@ -2429,7 +2437,7 @@ void delete_thread(psprecomp::Runtime &runtime, psprecomp::AllegrexContext &ctx)
         return;
     }
 
-    features::intro_movie::note_thread_deleted(runtime, ctx, target->second.name);
+    g_intro_movie.note_thread_deleted(runtime, ctx, target->second.name);
     if (thread_diag()) {
         std::cerr << "[tow2] delete thread uid=" << uid << " name=\""
                   << target->second.name << "\" pc="
@@ -2438,7 +2446,7 @@ void delete_thread(psprecomp::Runtime &runtime, psprecomp::AllegrexContext &ctx)
     // Title-screen handoff: the module checks PSPRECOMP_TOW2_TITLE_TRIGGER
     // itself and does nothing for ordinary thread deletions.
     if (target->second.name == "soundThread") {
-        features::title_screen::on_sound_thread_deleted(runtime, ctx);
+        g_title_screen.on_sound_thread_deleted(runtime, ctx);
     }
 
     // The target must not be scheduled again, even if the caller skipped
@@ -2556,7 +2564,7 @@ void evf_log(const char *op, std::uint32_t uid, const EventFlagRecord &flag,
         flag.name == "cSoundMusic" || flag.name == "cSoundVoice" ||
         flag.name == "cOnMediaStream";
     if (!interesting) return;
-    if (!features::intro_movie::video_eof() && flag.name != "control_waitFlag") return;
+    if (!g_intro_movie.video_eof() && flag.name != "control_waitFlag") return;
     static std::unordered_map<std::string, std::uint32_t> counts;
     auto &count = counts[flag.name];
     if (count >= 20u) return;
@@ -2668,7 +2676,7 @@ void poll_event_flag(psprecomp::Runtime &runtime, psprecomp::AllegrexContext &ct
         static bool first_object = true;
         static bool eof_object = false;
         const std::uint32_t object = ctx.gpr[18];
-        if ((first_object || (features::intro_movie::video_eof() && !eof_object)) &&
+        if ((first_object || (g_intro_movie.video_eof() && !eof_object)) &&
             object != 0u && runtime.memory().contains(object, 0x30u)) {
             std::cerr << "[tow2-sound] stream object=" << psprecomp::hex32(object)
                       << " +00=" << psprecomp::hex32(runtime.memory().load32(object + 0x00u))
@@ -2685,10 +2693,10 @@ void poll_event_flag(psprecomp::Runtime &runtime, psprecomp::AllegrexContext &ct
                       << " +2C=" << psprecomp::hex32(runtime.memory().load32(object + 0x2Cu))
                       << "\n";
             first_object = false;
-            if (features::intro_movie::video_eof()) eof_object = true;
+            if (g_intro_movie.video_eof()) eof_object = true;
         }
     }
-    if (sound_diag() && features::intro_movie::video_eof() && flag->second.name == "cOnMediaStream") {
+    if (sound_diag() && g_intro_movie.video_eof() && flag->second.name == "cOnMediaStream") {
         static std::uint32_t logs = 0u;
         if (logs++ < 100u) {
             const auto current = g_scheduler.threads.find(g_scheduler.current_uid);
@@ -2703,7 +2711,7 @@ void poll_event_flag(psprecomp::Runtime &runtime, psprecomp::AllegrexContext &ct
     // Diagnostic: some media consumers clear the event bits on the first poll
     // and then keep polling. Re-publish the event while probing the title gate.
     if (tow2::env_present("PSPRECOMP_TOW2_FORCE_MEDIA_EVENTS") &&
-        features::intro_movie::video_eof() && flag->second.name == "cOnMediaStream" && bits == 0x0Fu) {
+        g_intro_movie.video_eof() && flag->second.name == "cOnMediaStream" && bits == 0x0Fu) {
         flag->second.pattern |= 0x0Fu;
     }
     if (!event_flag_satisfied(flag->second.pattern, waiter)) {
@@ -2916,7 +2924,7 @@ std::int32_t open_host_file(psprecomp::Runtime &runtime, const std::string &psp_
     if (host_path.extension() == ".pmf") {
         // PSMF packets are 2048 bytes; the packet count drives ringbuffer
         // accounting for the intro movie (features/tow2_intro_movie.cpp).
-        features::intro_movie::note_pmf_source(
+        g_intro_movie.note_pmf_source(
             host_path.string(), static_cast<std::uint32_t>(handle.size / 2048u));
     }
 
@@ -3012,7 +3020,7 @@ std::int32_t read_host_file(psprecomp::Runtime &runtime, std::int32_t fd,
                   << " ra=" << psprecomp::hex32(caller_ra)
                   << " uid=" << g_scheduler.current_uid << "\n";
         if (got >= 2000000u) g_charmake_archive_loaded = true;
-        features::title_screen::note_title_archive_loaded(
+        g_title_screen.note_title_archive_loaded(
             buffer, static_cast<std::uint32_t>(got));
         if (runtime.memory().contains(buffer + 0x160u, 16u) &&
             runtime.memory().contains(buffer + 0x26Cu, 4u)) {
@@ -4029,9 +4037,9 @@ void signal_semaphore(psprecomp::Runtime &runtime, psprecomp::AllegrexContext &c
     // complete first. The vblank model still wakes the highest-priority
     // sleeper, which is the mount thread.
     if (tow2::env_present("PSPRECOMP_TOW2_HOLD_MAIN_SEMA") &&
-        features::title_screen::mount_thread_uid() >= 0 &&
+        g_title_screen.mount_thread_uid() >= 0 &&
         uid == g_sleep_semaphore_uid &&
-        g_scheduler.current_uid == features::title_screen::mount_thread_uid()) {
+        g_scheduler.current_uid == g_title_screen.mount_thread_uid()) {
         static bool logged = false;
         if (!logged) {
             logged = true;
@@ -4047,7 +4055,7 @@ void signal_semaphore(psprecomp::Runtime &runtime, psprecomp::AllegrexContext &c
         // PSP semaphores wake the highest-priority waiter that fits.
         std::size_t best = semaphore->second.waiters.size();
         int best_priority = std::numeric_limits<int>::max();
-        const bool hold_main = features::title_screen::mount_thread_uid() >= 0 &&
+        const bool hold_main = g_title_screen.mount_thread_uid() >= 0 &&
             tow2::env_present("PSPRECOMP_TOW2_HOLD_MAIN_SEMA");
         for (std::size_t i = 0; i < semaphore->second.waiters.size(); ++i) {
             const SemaphoreWaiter &candidate = semaphore->second.waiters[i];
@@ -4123,7 +4131,7 @@ void initialize_scheduler(psprecomp::Runtime &runtime) {
     g_scheduler = Scheduler{};
     g_scheduler.next_stack_top = kUserRamTop - kModuleStackSize;
     g_sleep_semaphore_uid = -1;
-    features::title_screen::set_mount_thread_uid(-1);
+    g_title_screen.set_mount_thread_uid(-1);
     g_next_vblank_us = 16683u;
 
     ThreadRecord module{};
@@ -4159,7 +4167,7 @@ const char *thread_state_name(ThreadState state) {
 } // namespace
 
 void report_threads() {
-    const psprecomp::GuestMemory *movie_memory = features::intro_movie::memory();
+    const psprecomp::GuestMemory *movie_memory = g_intro_movie.memory();
     std::cerr << "[tow2] thread states:\n";    for (const auto &[uid, thread] : g_scheduler.threads) {
         std::cerr << "  uid=" << uid << " name=\"" << thread.name
                   << "\" state=" << thread_state_name(thread.state)
@@ -4269,9 +4277,9 @@ void report_threads() {
     }
     if (movie_memory != nullptr &&
         tow2::env_present("PSPRECOMP_TOW2_TITLE_VTABLE") &&
-        features::title_screen::title_object() != 0u &&
-        movie_memory->contains(features::title_screen::title_object() + 12036u, 4u)) {
-        const std::uint32_t container = features::title_screen::title_object() + 12032u;
+        g_title_screen.title_object() != 0u &&
+        movie_memory->contains(g_title_screen.title_object() + 12036u, 4u)) {
+        const std::uint32_t container = g_title_screen.title_object() + 12032u;
         const std::uint32_t vtable = movie_memory->load32(container);
         std::cerr << "[tow2-vt] final container=" << psprecomp::hex32(container)
                   << " vtable=" << psprecomp::hex32(vtable)
@@ -4414,7 +4422,7 @@ void report_threads() {
                   << "\" pattern=" << psprecomp::hex32(flag.pattern)
                   << " waiters=" << flag.waiters.size() << "\n";
     }
-    features::intro_movie::report_state();
+    g_intro_movie.report_state();
 }
 
 // Diagnostic guard for the game's free() (0x08A7680C), which is the generated
@@ -4549,7 +4557,7 @@ void mem_diff_present(psprecomp::Runtime &runtime) {
                   << " frame=" << g_present_count
                   << " addr=" << psprecomp::hex32(address)
                   << " len=" << length
-                  << " pad=" << psprecomp::hex32(features::pad_input::injected_pad_mask(g_scheduler.now_us)) << "\n";
+                  << " pad=" << psprecomp::hex32(g_pad_input.injected_pad_mask(g_scheduler.now_us)) << "\n";
         return;
     }
     if (g_scheduler.now_us < end_us) return;
@@ -4574,7 +4582,7 @@ void mem_diff_present(psprecomp::Runtime &runtime) {
               << " frame=" << g_present_count
               << " changed_words=" << changes
               << " logged=" << logged
-              << " pad=" << psprecomp::hex32(features::pad_input::injected_pad_mask(g_scheduler.now_us)) << "\n";
+              << " pad=" << psprecomp::hex32(g_pad_input.injected_pad_mask(g_scheduler.now_us)) << "\n";
 }
 
 // Probe a guest global that holds the input-state pointer and log its cached
@@ -4952,7 +4960,7 @@ void sndp_stub_trace(psprecomp::Runtime &runtime, psprecomp::AllegrexContext &ct
 
 void register_overrides(psprecomp::Runtime &runtime) {
     // Scripted pad/analog input and the opt-in menu button-state trace.
-    features::pad_input::register_overrides(runtime,
+    g_pad_input.register_overrides(runtime,
                                             [] { return g_scheduler.now_us; });
     if (tow2::env_present("PSPRECOMP_TOW2_FIELD_CONTROL")) {
         runtime.register_function(0x08A76974u, &character_alloc_trace,
@@ -5083,13 +5091,13 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
         psprecomp::set_runtime_pre_chained_call_hook(&chained_call_pre_hook);
     // Title screen: reserved thread entries, GE draw stub and the
     // movie-ended handoff live in features/tow2_title_screen.cpp.
-    features::title_screen::KernelBridge title_bridge;
+    features::title_screen::TitleScreenFeature::KernelBridge title_bridge;
     title_bridge.create_thread = &create_guest_thread;
     title_bridge.start_thread = &start_guest_thread;
     title_bridge.hold_user_main = &hold_user_main_for_title_mount;
     title_bridge.seed_ge_context = &seed_title_ge_context;
     title_bridge.arm_container_drive_probe = &arm_container_drive_probe;
-    features::title_screen::register_hle(runtime, title_bridge);
+    g_title_screen.register_hle(runtime, title_bridge);
     if (tow2::env_present("PSPRECOMP_TOW2_EXIT_DIAG")) {
         std::atexit([] {
             std::cerr << "[tow2-exit] t_us=" << g_scheduler.now_us
@@ -5438,8 +5446,8 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
             // handoff, so boot is unaffected. This keeps it runnable (priority
             // 17) and prevents the scheduler from resuming user_main (63)
             // before the mount and its asset dispatch have run.
-            if (features::title_screen::mount_thread_uid() >= 0 &&
-                g_scheduler.current_uid == features::title_screen::mount_thread_uid() &&
+            if (g_title_screen.mount_thread_uid() >= 0 &&
+                g_scheduler.current_uid == g_title_screen.mount_thread_uid() &&
                 tow2::env_present("PSPRECOMP_TOW2_MOUNT_SPIN")) {
                 ctx.set_gpr(2, 0u);
                 return;
@@ -5585,7 +5593,7 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
 
     // Intro movie: sceDmacMemcpy (movie-frame present) + the full sceMpeg
     // contract live in features/tow2_intro_movie.cpp.
-    features::intro_movie::Callbacks movie_callbacks;
+    features::intro_movie::IntroMovieFeature::Callbacks movie_callbacks;
     movie_callbacks.present_count = [] {
         return static_cast<std::uint32_t>(g_present_count);
     };
@@ -5594,7 +5602,7 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
                                           std::uint32_t pattern) {
         return reset_named_event_flag(api, name, pattern);
     };
-    features::intro_movie::register_hle(runtime, movie_callbacks);
+    g_intro_movie.register_hle(runtime, movie_callbacks);
 
     runtime.register_hle("StdioForUser", 0x172D316Eu, // sceKernelStdout
         [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
@@ -6009,7 +6017,7 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
         [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
             const std::uint32_t vcount =
                 static_cast<std::uint32_t>(g_scheduler.now_us / 16683u);
-            features::intro_movie::observe_vcount(rt, ctx, vcount);
+            g_intro_movie.observe_vcount(rt, ctx, vcount);
             ctx.set_gpr(2, vcount);
         });
     runtime.register_hle("sceDisplay", 0xDBA6C4C4u, // sceDisplayGetFramePerSec
@@ -6039,7 +6047,7 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
                 ctx.set_gpr(2, 0u);
                 return;
             }
-            std::uint32_t buttons = features::pad_input::injected_pad_mask(g_scheduler.now_us);
+            std::uint32_t buttons = g_pad_input.injected_pad_mask(g_scheduler.now_us);
             if (tow2::env_present("PSPRECOMP_TOW2_CTRL_DIAG")) {
                 static std::uint64_t reads = 0u;
                 ++reads;
@@ -6060,7 +6068,7 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
                 rt.memory().zero(at, 16u);
                 rt.memory().store32(at, static_cast<std::uint32_t>(g_scheduler.now_us));
                 rt.memory().store32(at + 4u, buttons);
-                rt.memory().store32(at + 8u, features::pad_input::injected_analog(g_scheduler.now_us));
+                rt.memory().store32(at + 8u, g_pad_input.injected_analog(g_scheduler.now_us));
                 rt.memory().store32(at + 12u, 0u);
             }
             ctx.set_gpr(2, count);
