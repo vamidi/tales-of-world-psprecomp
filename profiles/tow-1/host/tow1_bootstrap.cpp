@@ -24,7 +24,11 @@
 namespace tow1 {
 namespace {
 
-constexpr std::uint64_t kDefaultMaxDispatches = 10'000'000ull;
+// The opening movie alone runs 104 s at real time and consumes ~180M guest
+// dispatches before the title/title-menu path is reached.  The old 10M default
+// stopped mid-movie at the movie loop (0x08B1AEA8); keep enough headroom for
+// the full title sequence.
+constexpr std::uint64_t kDefaultMaxDispatches = 1'000'000'000ull;
 
 #if defined(__SWITCH__)
 Thread g_watchdog_thread{};

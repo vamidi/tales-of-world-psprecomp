@@ -305,6 +305,44 @@ Deferred/real-contract work:
 
 Recent source changes:
 
+- Post-movie title screen fix (2026-12-20).  The Title task (`0x088216AC`)
+  blocks in `0x08821658` waiting for `user_main` to clear the request pointer
+  `0x08DB61D0`, while pumping the module queue (`0x08B17F8C`).  That pump
+  clears its list head and sleeps in `sceKernelSleepThread`; once the movie
+  ended, `user_main` cleared the pointer but never woke the sleeping
+  `ModuleDispatcher` thread in the cooperative scheduler, so the Title task
+  never returned and the per-frame title UI build (`0x08821844`) never ran.
+  Fixes in `tow1_hle.cpp`: after `g_mpeg_video_eof`, pump sleeps at
+  `0x08B17FD8` restore the cleared list head and use a 1 ms delay instead of
+  an indefinite sleep; `sceDisplayWaitVblankStartCB` wakes a sleeping
+  `ModuleDispatcher` once the title request pointer is clear and yields
+  `user_main`.  Also guarded the `TOW1_PPT_DIAG` post-hook's read of
+  `0x000E9480` (unmapped, previously crashed diagnostics).  Verified:
+  `SKIP_MOVIE=1` and full natural 104 s movie both reach the rendered title
+  screen ("TALES OF THE WORLD: Radiant Mythology", PRESS START, copyright).
+
+- Default dispatch budget (2026-12-20).  `kDefaultMaxDispatches` in
+  `tow1_bootstrap.cpp` was 10M, which ended mid-movie at the movie loop
+  (`0x08B1AEA8`, ~frame 180) when launched without an explicit cap (e.g.
+  `play.bat`).  Raised to 1,000,000,000 so the full 104 s real-time movie and
+  title path fit without a dispatch-limit stop.
+
+- Opening movie stale-frame fix (2026-12-20).  `sceMpegAvcDecode`'s
+  wall-clock 29.97 fps pacer returned success with the guest "frame ready"
+  flag set on skipped calls without writing pixels.  The guest movie wrapper
+  (`0x08B1D1C4`) then advanced its display-buffer queue, so every other
+  60 Hz vblank presented a stale decode buffer (captured presents alternated
+  between the current source frame and old frames from earlier in the
+  movie).  The early-return path now re-blits the last decoded frame
+  (`g_mpeg_frame`) into the destination buffer requested by the guest and
+  only then reports frame-ready.  Verified with a frame capture
+  (presents 1150-1250 map monotonically to source frames 310-366 with no
+  stale entries) and a 125 s run: all 104 decode windows / 3120 source frames
+  decoded, `avc_calls=6238` (~2 calls/frame), movie tears down normally at
+  EOF.  Note: returning frame-ready=0 instead caused the guest movie loop to
+  spin/consume ringbuffer AUs faster and abort the movie early (~frame 559),
+  so do not suppress the flag after the first frame.
+
 - Post-movie black screen reproduced headless (2026-12-14).  Paced runs
   (`NO_WINDOW=1`, default vsync, ~60 presents/s) show:
   - Natural movie end (103.9 s, 3120 frames): real black frame at present

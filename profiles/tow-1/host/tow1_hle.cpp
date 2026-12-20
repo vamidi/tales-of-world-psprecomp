@@ -640,6 +640,8 @@ std::unordered_map<std::uint32_t, MpegState> g_mpeg_states;
 std::unique_ptr<tow1::MpegPlayer> g_mpeg_player;
 std::unique_ptr<tow1::AtracPlayer> g_atrac_player;
 std::vector<std::uint8_t> g_mpeg_frame;
+int g_mpeg_frame_width = 0;
+int g_mpeg_frame_height = 0;
 bool g_mpeg_video_eof = false;
 bool g_atrac_eof = false;
 // The guest's movie pump tracks how many bytes of the PMF stream it has fed
@@ -1797,6 +1799,16 @@ void sleep_thread(psprecomp::Runtime &runtime, psprecomp::AllegrexContext &ctx) 
         ctx.set_gpr(2, 0x80020198u);
         return;
     }
+    if (g_mpeg_video_eof && ctx.gpr[31] == 0x08B17FD8u &&
+        ctx.gpr[18] != 0u && runtime.memory().contains(ctx.gpr[18], 4u)) {
+        // Module queue pump: restore the list head it cleared before its
+        // sleep, then use a short time slice instead of an indefinite sleep
+        // so the cooperative scheduler can keep the movie->title task loop
+        // moving once no other guest thread wakes the pump.
+        runtime.memory().store32(ctx.gpr[18], ctx.gpr[20]);
+        delay_current_thread(runtime, ctx, 1000u);
+        return;
+    }
     current->second.state = ThreadState::Sleeping;
     psprecomp::AllegrexContext suspended = ctx;
     suspended.set_gpr(2, 0u);
@@ -1805,6 +1817,17 @@ void sleep_thread(psprecomp::Runtime &runtime, psprecomp::AllegrexContext &ctx) 
     if (!activate_next_thread(ctx, "sleep-thread")) {
         runtime.stop("All PSP threads are sleeping");
     }
+}
+
+bool wake_thread_by_name(const char *name) {
+    for (auto &[uid, thread] : g_scheduler.threads) {
+        if (thread.name != name || thread.state != ThreadState::Sleeping) continue;
+        psprecomp::AllegrexContext context = thread.context;
+        context.set_gpr(2, 0u);
+        enqueue_thread(uid, context);
+        return true;
+    }
+    return false;
 }
 
 void wakeup_thread(psprecomp::Runtime &runtime, psprecomp::AllegrexContext &ctx) {
@@ -3326,9 +3349,10 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
                     }
                     std::cerr << "\n";
                 } else if (target_pc == 0x08B0F7B0u) {
+                    const std::uint32_t rect = rt.memory().contains(0x000E9480u, 4u)
+                        ? rt.memory().load32(0x000E9480u) : 0u;
                     std::cerr << "[tow1-render] FUN_08B0F7B0 ret=" << psprecomp::hex32(ctx.gpr[2])
-                              << " rect=" << psprecomp::hex32(rt.memory().load32(0x000E9480u))
-                              << "," << psprecomp::hex32(rt.memory().load32(0x000E9484u))
+                              << " rect=" << psprecomp::hex32(rect)
                               << " title=" << psprecomp::hex32(rt.memory().load32(0x08DB61D0u))
                               << "\n";
                 } else if (target_pc == 0x08B0F57Cu) {
@@ -4852,15 +4876,35 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
                 static video_clock::time_point next_video = video_clock::now();
                 const video_clock::time_point now = video_clock::now();
                 if (now < next_video) {
-                    // The guest movie loop needs the "frame ready" flag to keep
-                    // its state machine moving.  Suppress it only before the
-                    // first decoded frame, so the initial black buffer is not
-                    // presented (that was the movie-start flicker).
-                    if (ctx.gpr[8] != 0u && rt.memory().contains(ctx.gpr[8], 4u)) {
-                        const bool have_frame =
-                            g_mpeg_player && g_mpeg_player->decoded_frames() > 0u;
-                        rt.memory().store32(ctx.gpr[8], have_frame ? 1u : 0u);
+                    // No new frame is due yet.  Keep the guest's frame-ready
+                    // contract intact (its movie wrapper 0x08B1D1C4 advances
+                    // its display-buffer queue on flag=1), but re-blit the
+                    // last decoded frame into the destination buffer the guest
+                    // is about to present.  Returning flag=1 without writing
+                    // left that buffer with an older frame: the guest
+                    // alternates decode buffers, so every other 60 Hz vblank
+                    // presented a stale frame (flicker/stutter).  Duplicating
+                    // the last frame here gives proper 2:2 pulldown.
+                    const std::uint32_t init = ctx.gpr[8];
+                    bool ready = false;
+                    if (g_mpeg_player && g_mpeg_player->decoded_frames() > 0u &&
+                        !g_mpeg_frame.empty()) {
+                        const std::uint32_t buffer_ptr = ctx.gpr[7];
+                        const std::uint32_t destination =
+                            buffer_ptr != 0u && rt.memory().contains(buffer_ptr, 4u)
+                                ? rt.memory().load32(buffer_ptr) : 0u;
+                        MpegState *state = mpeg_state_for(rt, ctx.gpr[4]);
+                        const std::uint32_t width = ctx.gpr[6] != 0u ? ctx.gpr[6]
+                            : (state != nullptr && state->frame_width != 0u
+                                   ? state->frame_width : 480u);
+                        const std::uint32_t pixel_mode =
+                            state != nullptr ? state->pixel_mode : 3u;
+                        ready = write_mpeg_frame(
+                            rt, destination, width, pixel_mode, g_mpeg_frame,
+                            g_mpeg_frame_width, g_mpeg_frame_height);
                     }
+                    if (init != 0u && rt.memory().contains(init, 4u))
+                        rt.memory().store32(init, ready ? 1u : 0u);
                     ctx.set_gpr(2, 0u);
                     return;
                 }
@@ -4905,6 +4949,10 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
             int decoded_height = 0;
             const bool decoded = g_mpeg_player->decode_next(
                 g_mpeg_frame, decoded_width, decoded_height);
+            if (decoded) {
+                g_mpeg_frame_width = decoded_width;
+                g_mpeg_frame_height = decoded_height;
+            }
             if (!decoded) {
                 g_mpeg_video_eof = true;
                 // A real PSP keeps a few decoded frames in the AVC display
@@ -5104,8 +5152,15 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
             ctx.set_gpr(2, 0u);
         });
     runtime.register_hle("sceDisplay", 0x46F186C3u, // sceDisplayWaitVblankStartCB
-        [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
+        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
             display_wait_tick();
+            if (g_mpeg_video_eof &&
+                rt.memory().contains(0x08DB61D0u, 4u) &&
+                rt.memory().load32(0x08DB61D0u) == 0u &&
+                wake_thread_by_name("ModuleDispatcher")) {
+                delay_current_thread(rt, ctx, 0u);
+                return;
+            }
             ctx.set_gpr(2, 0u);
         });
     runtime.register_hle("sceDisplay", 0x8EB9EC49u, // sceDisplayWaitVblankCB

@@ -206,8 +206,30 @@ void window_present(const psprecomp::GuestMemory &memory, std::uint32_t address,
                       << " vtable=" << psprecomp::hex32(vtable)
                       << " vis=" << psprecomp::hex32(vis_object)
                       << " flag=" << psprecomp::hex32(flag)
-                      << (first != 0u && first == sentinel ? " EMPTY" : " nodes")
-                      << "\n";
+                      << (first != 0u && first == sentinel ? " EMPTY" : " nodes");
+            if (sentinel != 0u) {
+                std::uint32_t node = sentinel != 0u && memory.contains(sentinel, 4u)
+                    ? memory.load32(sentinel) : 0u;
+                for (unsigned index = 0u;
+                     index < 8u && node != 0u && node != sentinel &&
+                     memory.contains(node, 12u);
+                     ++index) {
+                    const std::uint32_t value = memory.load32(node + 8u);
+                    const std::uint32_t node_vtable = memory.contains(value, 4u)
+                        ? memory.load32(value) : 0u;
+                    const std::uint32_t vis = memory.contains(value + 48u, 4u)
+                        ? memory.load32(value + 48u) : 0u;
+                    const std::uint32_t vis_flag = memory.contains(vis + 4u, 1u)
+                        ? memory.load8(vis + 4u) : 0u;
+                    std::cerr << " [" << index << "] node=" << psprecomp::hex32(node)
+                              << " val=" << psprecomp::hex32(value)
+                              << " vt=" << psprecomp::hex32(node_vtable)
+                              << " vis=" << psprecomp::hex32(vis)
+                              << " flag8=" << vis_flag;
+                    node = memory.load32(node);
+                }
+            }
+            std::cerr << "\n";
         }
     }
 
