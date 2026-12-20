@@ -34,26 +34,30 @@ std::uint32_t load_pixel(const psprecomp::GuestMemory &memory, std::uint32_t add
         return (p & 0xFF00FF00u) | ((p & 0x00FF0000u) >> 16u) | ((p & 0x000000FFu) << 16u);
     }
     case 0u: {
+        // PSP 5650 stores BGR565 (red in the low bits), matching the GE
+        // pack16/unpack16 order.
         const std::uint32_t p = memory.load16(address);
-        const std::uint32_t r = (p >> 11u) & 0x1Fu;
+        const std::uint32_t r = p & 0x1Fu;
         const std::uint32_t g = (p >> 5u) & 0x3Fu;
-        const std::uint32_t b = p & 0x1Fu;
+        const std::uint32_t b = (p >> 11u) & 0x1Fu;
         return 0xFF000000u | ((r * 255u / 31u) << 16u) |
                ((g * 255u / 63u) << 8u) | (b * 255u / 31u);
     }
     case 1u: {
+        // PSP 5551: R bits 0-4, G bits 5-9, B bits 10-14, A bit 15.
         const std::uint32_t p = memory.load16(address);
-        const std::uint32_t r = (p >> 10u) & 0x1Fu;
+        const std::uint32_t r = p & 0x1Fu;
         const std::uint32_t g = (p >> 5u) & 0x1Fu;
-        const std::uint32_t b = p & 0x1Fu;
+        const std::uint32_t b = (p >> 10u) & 0x1Fu;
         return 0xFF000000u | ((r * 255u / 31u) << 16u) |
                ((g * 255u / 31u) << 8u) | (b * 255u / 31u);
     }
     default: {
+        // PSP 4444: R nibble 0, G nibble 4, B nibble 8, A nibble 12.
         const std::uint32_t p = memory.load16(address);
-        const std::uint32_t r = (p >> 8u) & 0xFu;
+        const std::uint32_t r = p & 0xFu;
         const std::uint32_t g = (p >> 4u) & 0xFu;
-        const std::uint32_t b = p & 0xFu;
+        const std::uint32_t b = (p >> 8u) & 0xFu;
         return 0xFF000000u | ((r * 17u) << 16u) | ((g * 17u) << 8u) | (b * 17u);
     }
     }

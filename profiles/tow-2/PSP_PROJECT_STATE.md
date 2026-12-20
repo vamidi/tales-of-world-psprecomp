@@ -3169,3 +3169,20 @@ Find where `field+0x3854+0x38` (the scene-table word `0x10C`) is first written
 during field setup and what supplies the 12. That writer is the map actor
 producer; extending it (or the map record it reads) is what adds a thirteenth
 actor. Appending rows to `0x08C99738` cannot do it.
+
+## 30. 16-bit framebuffer color order fixed (2026-12-20)
+
+- Symptom: boot logos and the title screen rendered with red/blue swapped
+  (blue Namco logo instead of red; pink title sky instead of blue).
+- Cause: the Win32 presenter conversion in `host/tow2_window.cpp`
+  (`load_pixel`) decoded formats 0/1/2 with PC RGB565/RGB555/RGBA4444 bit
+  positions. PSP display pixels use the GE ABGR order (R in the low bits):
+  format 0 BGR565, format 1 BGR5551, format 2 BGRA4444. Format 3 (8888) was
+  already correct, which is why the 8888 opening movie looked right while the
+  16-bit title frames were swapped.
+- Fix: decode R from the low bits for formats 0/1/2, matching
+  `pack16`/`unpack16` in `host/ge/ge_renderer.cpp` and the VCS framebuffer
+  capture path.
+- Verified with frame dumps: present 50 (Bandai Namco), present 200 (Namco
+  logo, now red), present 2800 (title screen, correct blue/purple sky and
+  green world tree).
