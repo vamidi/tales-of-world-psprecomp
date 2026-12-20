@@ -85,6 +85,59 @@ struct Scheduler {
 
 Scheduler g_scheduler;
 
+// Deterministic pad script: "time_us:mask[:hold_us],...".
+// Times and masks accept decimal or 0x-prefixed values.
+std::uint32_t scripted_pad_buttons() {
+    const char *script_text = std::getenv("PSPRECOMP_TOW1_PAD_SCRIPT");
+    if (script_text == nullptr || *script_text == '\0') return 0u;
+    struct PadEvent {
+        std::uint64_t time_us{};
+        std::uint32_t mask{};
+        std::uint64_t hold_us{250000u};
+    };
+    static bool loaded = false;
+    static std::vector<PadEvent> events;
+    if (!loaded) {
+        loaded = true;
+        const char *cursor = script_text;
+        while (*cursor != '\0') {
+            while (*cursor == ',' || *cursor == ' ' || *cursor == '\n')
+                ++cursor;
+            if (*cursor == '\0') break;
+            char *end = nullptr;
+            const unsigned long long time_value = std::strtoull(cursor, &end, 0);
+            if (end == cursor) break;
+            cursor = end;
+            if (*cursor != ':') break;
+            ++cursor;
+            const unsigned long long mask_value = std::strtoull(cursor, &end, 0);
+            if (end == cursor) break;
+            cursor = end;
+            PadEvent event;
+            event.time_us = time_value;
+            event.mask = static_cast<std::uint32_t>(mask_value);
+            if (*cursor == ':') {
+                ++cursor;
+                const unsigned long long hold_value = std::strtoull(cursor, &end, 0);
+                if (end != cursor && hold_value != 0u) {
+                    event.hold_us = hold_value;
+                }
+                cursor = end;
+            }
+            events.push_back(event);
+            while (*cursor != '\0' && *cursor != ',') ++cursor;
+        }
+    }
+    std::uint32_t buttons = 0u;
+    for (const PadEvent &event : events) {
+        if (g_scheduler.now_us >= event.time_us &&
+            g_scheduler.now_us < event.time_us + event.hold_us) {
+            buttons |= event.mask;
+        }
+    }
+    return buttons;
+}
+
 struct PartitionBlock {
     std::string name;
     std::uint32_t address{};
@@ -4242,60 +4295,7 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
                 ctx.set_gpr(2, 0u);
                 return;
             }
-            std::uint32_t buttons = window_buttons();
-            // Deterministic pad script: "time_us:mask[:hold_us],...".
-            // Times and masks accept decimal or 0x-prefixed values.
-            if (const char *script_text =
-                    std::getenv("PSPRECOMP_TOW1_PAD_SCRIPT");
-                script_text != nullptr && *script_text != '\0') {
-                struct PadEvent {
-                    std::uint64_t time_us{};
-                    std::uint32_t mask{};
-                    std::uint64_t hold_us{250000u};
-                };
-                static bool loaded = false;
-                static std::vector<PadEvent> events;
-                if (!loaded) {
-                    loaded = true;
-                    const char *cursor = script_text;
-                    while (*cursor != '\0') {
-                        while (*cursor == ',' || *cursor == ' ' || *cursor == '\n')
-                            ++cursor;
-                        if (*cursor == '\0') break;
-                        char *end = nullptr;
-                        const unsigned long long time_value =
-                            std::strtoull(cursor, &end, 0);
-                        if (end == cursor) break;
-                        cursor = end;
-                        if (*cursor != ':') break;
-                        ++cursor;
-                        const unsigned long long mask_value =
-                            std::strtoull(cursor, &end, 0);
-                        if (end == cursor) break;
-                        cursor = end;
-                        PadEvent event;
-                        event.time_us = time_value;
-                        event.mask = static_cast<std::uint32_t>(mask_value);
-                        if (*cursor == ':') {
-                            ++cursor;
-                            const unsigned long long hold_value =
-                                std::strtoull(cursor, &end, 0);
-                            if (end != cursor && hold_value != 0u) {
-                                event.hold_us = hold_value;
-                            }
-                            cursor = end;
-                        }
-                        events.push_back(event);
-                        while (*cursor != '\0' && *cursor != ',') ++cursor;
-                    }
-                }
-                for (const PadEvent &event : events) {
-                    if (g_scheduler.now_us >= event.time_us &&
-                        g_scheduler.now_us < event.time_us + event.hold_us) {
-                        buttons |= event.mask;
-                    }
-                }
-            }
+            std::uint32_t buttons = window_buttons() | scripted_pad_buttons();
             if (g_post_osk_input_active) {
                 if (g_scheduler.now_us < g_post_osk_input_until_us) {
                     buttons |= g_post_osk_input_mask;
@@ -4939,8 +4939,10 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
             // flag 0xE94A4=1, so FUN_08b1ad88 bypasses its own pad read).  The
             // host shortcut therefore accepts any button; Select/Start are the
             // guest's event-movie skip buttons, not this movie's.
+            const std::uint32_t skip_buttons =
+                window_buttons() | scripted_pad_buttons();
             if (!g_mpeg_video_eof &&
-                (window_buttons() != 0u || skip_by_env) &&
+                (skip_buttons != 0u || skip_by_env) &&
                 g_mpeg_player->decoded_frames() > 0u) {
                 if (mpeg_diag()) std::cerr << "[tow1-mpeg] skip requested by pad\n";
                 g_mpeg_player->skip_to_end();
@@ -5032,6 +5034,13 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
         });
     runtime.register_hle("sceMpeg", 0x4571CC64u, // sceMpegAvcDecodeFlush
         [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
+            // The guest's own Start/Select skip path (0x08B1B140) sets skip
+            // state then calls AvcDecodeFlush before leaving the movie pump.
+            // Mark both streams ended so the post-movie title handoff follows
+            // the same path as a natural or host-initiated skip.
+            if (g_mpeg_player) g_mpeg_player->skip_to_end();
+            g_mpeg_video_eof = true;
+            g_atrac_eof = true;
             ctx.set_gpr(2, 0u);
         });
     runtime.register_hle("sceMpeg", 0xF8DCB679u, // sceMpegQueryAtracEsSize

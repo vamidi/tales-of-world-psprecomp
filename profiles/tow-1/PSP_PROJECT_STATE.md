@@ -305,6 +305,18 @@ Deferred/real-contract work:
 
 Recent source changes:
 
+- Intro movie pad skip fix (2026-12-20).  Pressing Start/Select during the
+  opening movie takes the guest's own skip branch (0x08B1B140), which calls
+  `sceMpegAvcDecodeFlush` and leaves the pump before either stream reports
+  EOF.  The HLE flush handler was a no-op, so `g_mpeg_video_eof` stayed false
+  and the post-movie title handoff workaround never engaged; the movie
+  teardown blocked waiting for `soundThread`.  `sceMpegAvcDecodeFlush` now
+  marks both streams ended and stops the host movie player.  Verified:
+  Start/Select during the movie reach the rendered title screen, as do
+  other buttons via the host shortcut.  Also routed `PSPRECOMP_TOW1_PAD_SCRIPT`
+  through a shared `scripted_pad_buttons()` helper used by both `sceCtrl`
+  reads and the movie skip check.
+
 - Post-movie title screen fix (2026-12-20).  The Title task (`0x088216AC`)
   blocks in `0x08821658` waiting for `user_main` to clear the request pointer
   `0x08DB61D0`, while pumping the module queue (`0x08B17F8C`).  That pump
