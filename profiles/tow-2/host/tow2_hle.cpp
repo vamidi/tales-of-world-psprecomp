@@ -4,6 +4,9 @@
 #include "features/tow2_intro_movie.hpp"
 #include "features/tow2_title_screen.hpp"
 #include "tow2_isolated_aot.hpp"
+#include "kernel/tow2_kernel_objects.hpp"
+#include "kernel/tow2_memory_partitions.hpp"
+#include "kernel/tow2_scheduler.hpp"
 
 #include "tow2_atrac.hpp"
 #include "tow2_atrac_stream.hpp"
@@ -42,13 +45,14 @@
 // ToW2 HLE core
 // ============================================================================
 //
-// This translation unit owns the host-side PSP kernel/OS emulation for the
-// Tales of the World: Radiant Mythology 2 profile:
+// This translation unit owns the remaining host-side PSP OS emulation for the
+// Tales of the World: Radiant Mythology 2 profile and wires the kernel
+// subsystem classes together:
 //
-//   * the cooperative round-robin scheduler (threads, priorities, delays,
-//     vblank-driven time slices, thread end waiters),
-//   * kernel object tables (semaphores, mutexes, event flags, mailboxes,
-//     callbacks, memory partitions, modules),
+//   * kernel classes (host/kernel/): MemoryPartitions (guest allocation arena),
+//     Scheduler (threads, priorities, delays, ready queue, thread end waits)
+//     and KernelObjects (semaphores, mutexes, event flags, mailboxes,
+//     callbacks, SleepSema/vblank model);
 //   * IoFileMgr (guest files under the game root, raw UMD sector reads, EZBIND
 //     archive indexing), ModuleMgr (main EBOOT + libfile.prx), sceLibFont
 //     (guest font contract backed by the host rasterizer),
@@ -69,7 +73,8 @@
 //   tow2_pad_input.{hpp,cpp}      deterministic pad/analog scripts and the
 //                                 periodic "press Start to begin" helper.
 // Shared helpers: tow2_env.hpp (getenv_s wrapper), tow2_isolated_aot.*
-// (synchronous isolated guest calls used by probes/models).
+// (synchronous isolated guest calls used by probes/models). Kernel subsystem
+// classes live under host/kernel/.
 //
 // Naming and diagnostics conventions:
 //   * g_* variables are mutable host state; k* are compile-time constants.
@@ -95,16 +100,9 @@ void libfile_register_generated_functions(Runtime &runtime);
 namespace tow2 {
 namespace {
 
-// Top of PSP user RAM; thread stacks and kernel contexts grow downward from
-// here while the memory partition arena grows upward.
-constexpr std::uint32_t kUserRamTop = 0x0A000000u;
-// Stack reserved for the module_start boot thread (64 KiB).
-constexpr std::uint32_t kModuleStackSize = 0x10000u;
-// Sentinel `ra` used by HLE-created thread entry points; address 0 is
-// registered as the thread-return trampoline (thread_return_trampoline).
-constexpr std::uint32_t kThreadReturnPc = 0x00000000u;
-// Title-screen thread entry addresses and state live in
-// features/tow2_title_screen.cpp.
+// Top-of-user-RAM and module-start stack constants live in
+// kernel/tow2_scheduler.cpp. Title-screen thread entry addresses and state
+// live in features/tow2_title_screen.cpp.
 
 // Secondary plain-ELF module: libfile.prx is loaded and executed at a free
 // kernel-area base instead of being HLE-stubbed.
@@ -118,190 +116,12 @@ std::uint32_t g_libfile_gp = 0;         // guest gp for libfile.prx
 std::uint32_t g_libfile_stack_top = 0;  // current stack top for its calls
 bool g_libfile_loaded = false;          // module_start/relocation done
 
-// PSP thread lifecycle as modeled by the scheduler:
-//   Created  - sceKernelCreateThread done, not started (dormant)
-//   Ready    - runnable in the ready queue
-//   Running  - currently dispatched thread
-//   Delayed  - waiting for scheduler time >= delay_until_us
-//   Waiting  - blocked on a semaphore/event flag/mutex/mbx/thread end
-//   Sleeping - sceKernelSleepThread (woken by sceKernelWakeupThread)
-//   Completed- exited; kept until waiters are served/delete
-enum class ThreadState {
-    Created,
-    Ready,
-    Running,
-    Delayed,
-    Waiting,
-    Sleeping,
-    Completed,
-};
-
-// One guest PSP thread. `context` is the saved CPU state at its next
-// instruction (or the HLE return context while blocked/waiting).
-struct ThreadRecord {
-    std::string name;                // thread name passed to CreateThread
-    std::uint32_t entry{};           // thread entry address
-    std::uint32_t priority{};        // PSP priority: lower number runs first
-    std::uint32_t stack_size{};      // requested stack bytes (rounded to 256)
-    std::uint32_t attributes{};      // THREAD_ATTR_* flags
-    std::uint32_t stack_top{};       // highest stack address (exclusive)
-    std::uint32_t stack_bottom{};    // lowest stack address
-    std::uint32_t kernel_context{};  // per-thread kernel context (stack_top-0x100)
-    ThreadState state{ThreadState::Created};
-    std::uint32_t exit_status{};     // value passed to ExitThread/DeleteThread
-    psprecomp::AllegrexContext context{};
-    std::uint64_t delay_until_us{};  // wake-up time for Delayed threads
-    std::uint64_t delay_sequence{};  // FIFO tie-breaker among equal deadlines
-};
-
-// A runnable thread in the ready queue. `sequence` preserves round-robin
-// ordering among equal priorities (PSP scheduler runs lowest priority number,
-// oldest queue entry first).
-struct ReadyEntry {
-    std::int32_t uid{};
-    std::uint64_t sequence{};
-};
-
-// A thread blocked in sceKernelWaitThreadEnd on another thread's uid.
-// `status_pointer` is the optional guest pointer receiving the exit status.
-struct ThreadWaiter {
-    std::int32_t uid{};
-    std::uint32_t status_pointer{};
-    psprecomp::AllegrexContext context{};
-};
-
-// The cooperative scheduler state.
-struct Scheduler {
-    std::unordered_map<std::int32_t, ThreadRecord> threads; // uid -> thread
-    std::vector<ReadyEntry> ready;                          // runnable queue
-    // uid -> threads waiting for that uid to end
-    std::unordered_map<std::int32_t, std::vector<ThreadWaiter>> end_waiters;
-    std::int32_t current_uid{0};   // uid currently executing HLE/guest code
-    std::int32_t next_uid{1};      // next thread uid to hand out
-    std::uint32_t next_stack_top{kUserRamTop - kModuleStackSize}; // stack bump
-    std::uint64_t now_us{0};       // virtual guest time in microseconds
-    std::uint64_t next_sequence{1}; // monotonic sequence for ready/delay order
-};
-
-Scheduler g_scheduler;
-
-// One guest memory allocation from sceKernelAllocPartitionMemory/
-// sceKernelAllocMemoryBlock. The arena grows upward from `next_address`
-// (aligned to 0x100) and must stay below the thread stack region.
-struct PartitionBlock {
-    std::string name;
-    std::uint32_t address{};
-    std::uint32_t size{};
-};
-
-// Guest memory partition table (UIDs start at 0x100; see NID handlers for
-// SysMemUserForUser allocations).
-struct PartitionTable {
-    std::int32_t next_uid{0x100};
-    std::uint32_t next_address{};
-    std::unordered_map<std::int32_t, PartitionBlock> blocks;
-};
-
-PartitionTable g_partitions;
-
-// A thread blocked in sceKernelWaitSema for `count` units of a semaphore.
-struct SemaphoreWaiter {
-    std::int32_t uid{};
-    std::int32_t count{};
-    psprecomp::AllegrexContext context{};
-};
-
-// A PSP counting semaphore. `value` is the current count (0..maximum).
-// Waiters are woken highest-priority-first; the title's SleepSema (uid from
-// the first CreateSema named "SleepSema") is driven by the vblank model.
-struct SemaphoreRecord {
-    std::string name;
-    std::int32_t value{};
-    std::int32_t maximum{};
-    std::vector<SemaphoreWaiter> waiters;
-};
-
-std::unordered_map<std::int32_t, SemaphoreRecord> g_semaphores;
-std::int32_t g_next_semaphore_uid = 0x200;
-
-// The title's main loop waits on a semaphore named "SleepSema". The scheduler
-// tick models a vblank signal for it; opt out with
-// PSPRECOMP_TOW2_NO_VBLANK_SEMA=1.
-std::int32_t g_sleep_semaphore_uid = -1;
-std::uint64_t g_next_vblank_us = 16683u;
-// Set by the title mount-thread diagnostic so the sleep-semaphore handshake
-// does not wake user_main before the mount has completed.
-
-// A guest callback registered through sceKernelCreateCallback (used by
-// sceGeSetCallback and thread exit notifications).
-struct CallbackRecord {
-    std::string name;
-    std::uint32_t function{};  // guest callback address
-    std::uint32_t argument{};  // guest argument passed as a1
-    std::int32_t owner_uid{};  // creating thread uid
-};
-
-std::unordered_map<std::int32_t, CallbackRecord> g_callbacks;
-std::int32_t g_next_callback_uid = 0x300;
-
-// A thread blocked in sceKernelLockMutex.
-struct MutexWaiter {
-    std::int32_t uid{};
-    std::int32_t count{};
-    psprecomp::AllegrexContext context{};
-};
-
-// A recursive PSP mutex: `owner` is the owning thread uid (-1 when free),
-// `count` is the recursion depth, `waiters` are blocked lock requests.
-struct MutexRecord {
-    std::string name;
-    std::int32_t owner{-1};
-    std::int32_t count{};
-    std::vector<MutexWaiter> waiters;
-};
-
-std::unordered_map<std::int32_t, MutexRecord> g_mutexes;
-std::int32_t g_next_mutex_uid = 0x400;
-
-// A thread blocked waiting on an event flag pattern. `mode` carries the PSP
-// wait flags: bit0 AND (else OR), bit4 CLEARALL, bit5 CLEAR (clear matched
-// bits on wake). `output_pointer` receives the resulting pattern word.
-struct EventFlagWaiter {
-    std::int32_t uid{};
-    std::uint32_t bits{};
-    std::uint32_t mode{};
-    std::uint32_t output_pointer{};
-    psprecomp::AllegrexContext context{};
-};
-
-// A named PSP event flag. `pattern` is the current 32-bit bit set; game code
-// signals them by name in models (e.g. "cOnMediaStream", "cSoundMusic",
-// "control_waitFlag").
-struct EventFlagRecord {
-    std::string name;
-    std::uint32_t pattern{};
-    std::vector<EventFlagWaiter> waiters;
-};
-
-std::unordered_map<std::int32_t, EventFlagRecord> g_event_flags;
-std::int32_t g_next_event_flag_uid = 0x500;
-
-// A thread blocked in sceKernelReceiveMbx.
-struct MbxWaiter {
-    std::int32_t uid{};
-    std::uint32_t output_pointer{};
-    psprecomp::AllegrexContext context{};
-};
-
-// A PSP message mailbox: FIFO of 32-bit message values.
-struct MbxRecord {
-    std::string name;
-    std::deque<std::uint32_t> messages;
-    std::vector<MbxWaiter> waiters;
-};
-
-std::unordered_map<std::int32_t, MbxRecord> g_mbxs;
-std::int32_t g_next_mbx_uid = 0x600;
+// Kernel subsystems: partition arena, thread scheduler and kernel objects.
+// The scheduler uses the partition bump pointer as its stack floor; kernel
+// objects block and wake threads through the scheduler.
+MemoryPartitions g_partitions;
+Scheduler g_scheduler(g_partitions);
+KernelObjects g_kernel(g_scheduler);
 
 // Open guest file descriptor backed by a host ifstream.
 //   device - true for the raw UMD block device "disc0:" (reads count 2048-byte
@@ -772,141 +592,6 @@ bool sound_diag() {
     return enabled;
 }
 
-// PSP priorities are inverted: a smaller number is a higher priority.
-std::uint32_t priority_of(std::int32_t uid) {
-    const auto found = g_scheduler.threads.find(uid);
-    return found != g_scheduler.threads.end() ? found->second.priority : 0xFFFFFFFFu;
-}
-
-void enqueue_thread(std::int32_t uid, const psprecomp::AllegrexContext &context) {
-    auto thread = g_scheduler.threads.find(uid);
-    if (thread == g_scheduler.threads.end()) return;
-    thread->second.state = ThreadState::Ready;
-    thread->second.context = context;
-
-    const auto existing = std::find_if(
-        g_scheduler.ready.begin(), g_scheduler.ready.end(),
-        [uid](const ReadyEntry &entry) { return entry.uid == uid; });
-    if (existing != g_scheduler.ready.end()) return; // preserve FIFO position
-
-    g_scheduler.ready.push_back(ReadyEntry{uid, g_scheduler.next_sequence++});
-}
-
-void promote_expired_delays() {
-    struct Expired {
-        std::int32_t uid;
-        std::uint64_t deadline;
-        std::uint64_t sequence;
-    };
-    std::vector<Expired> expired;
-    for (const auto &[uid, thread] : g_scheduler.threads) {
-        if (thread.state == ThreadState::Delayed &&
-            thread.delay_until_us <= g_scheduler.now_us) {
-            expired.push_back(Expired{uid, thread.delay_until_us, thread.delay_sequence});
-        }
-    }
-    std::sort(expired.begin(), expired.end(),
-              [](const Expired &left, const Expired &right) {
-                  if (left.deadline != right.deadline) return left.deadline < right.deadline;
-                  if (left.sequence != right.sequence) return left.sequence < right.sequence;
-                  return left.uid < right.uid;
-              });
-    for (const Expired &item : expired) {
-        const auto thread = g_scheduler.threads.find(item.uid);
-        if (thread != g_scheduler.threads.end()) {
-            enqueue_thread(item.uid, thread->second.context);
-        }
-    }
-}
-
-auto best_ready_thread() {
-    return std::min_element(
-        g_scheduler.ready.begin(), g_scheduler.ready.end(),
-        [](const ReadyEntry &left, const ReadyEntry &right) {
-            const std::uint32_t left_priority = priority_of(left.uid);
-            const std::uint32_t right_priority = priority_of(right.uid);
-            if (left_priority != right_priority) return left_priority < right_priority;
-            return left.sequence < right.sequence;
-        });
-}
-
-bool activate_next_thread(psprecomp::AllegrexContext &ctx, const char *reason) {
-    promote_expired_delays();
-    if (g_scheduler.ready.empty()) {
-        std::uint64_t earliest = std::numeric_limits<std::uint64_t>::max();
-        for (const auto &[uid, thread] : g_scheduler.threads) {
-            (void)uid;
-            if (thread.state == ThreadState::Delayed) {
-                earliest = std::min(earliest, thread.delay_until_us);
-            }
-        }
-        if (earliest != std::numeric_limits<std::uint64_t>::max()) {
-            g_scheduler.now_us = std::max(g_scheduler.now_us, earliest);
-            promote_expired_delays();
-        }
-    }
-    if (g_scheduler.ready.empty()) return false;
-
-    const auto selected = best_ready_thread();
-    const std::int32_t uid = selected->uid;
-    g_scheduler.ready.erase(selected);
-
-    const auto thread = g_scheduler.threads.find(uid);
-    if (thread == g_scheduler.threads.end()) return activate_next_thread(ctx, reason);
-
-    thread->second.state = ThreadState::Running;
-    g_scheduler.current_uid = uid;
-    ctx = thread->second.context;
-    psprecomp::set_runtime_thread_identity(uid, thread->second.name);
-
-    if (thread_diag()) {
-        std::cerr << "[tow2] switch reason=" << reason << " uid=" << uid
-                  << " name=" << thread->second.name
-                  << " pc=" << psprecomp::hex32(ctx.pc)
-                  << " sp=" << psprecomp::hex32(ctx.gpr[29])
-                  << " ready=" << g_scheduler.ready.size() << "\n";
-    }
-    return true;
-}
-
-void complete_current_thread(psprecomp::Runtime &runtime, psprecomp::AllegrexContext &ctx) {
-    const std::int32_t completed_uid = g_scheduler.current_uid;
-    std::uint32_t exit_status = 0u;
-    if (auto current = g_scheduler.threads.find(completed_uid);
-        current != g_scheduler.threads.end()) {
-        current->second.state = ThreadState::Completed;
-        exit_status = current->second.exit_status;
-    }
-    g_scheduler.ready.erase(
-        std::remove_if(g_scheduler.ready.begin(), g_scheduler.ready.end(),
-                       [completed_uid](const ReadyEntry &entry) {
-                           return entry.uid == completed_uid;
-                       }),
-        g_scheduler.ready.end());
-
-    const auto waiters = g_scheduler.end_waiters.find(completed_uid);
-    if (waiters != g_scheduler.end_waiters.end()) {
-        for (ThreadWaiter &waiter : waiters->second) {
-            waiter.context.set_gpr(2, exit_status);
-            if (waiter.status_pointer != 0u &&
-                runtime.memory().contains(waiter.status_pointer, 4u)) {
-                runtime.memory().store32(waiter.status_pointer, exit_status);
-            }
-            enqueue_thread(waiter.uid, waiter.context);
-        }
-        g_scheduler.end_waiters.erase(waiters);
-    }
-
-    if (!activate_next_thread(ctx, "thread-complete")) {
-        ctx.set_gpr(2, 0u);
-        runtime.stop("All PSP threads completed");
-    }
-}
-
-void thread_return_trampoline(psprecomp::Runtime &runtime, psprecomp::AllegrexContext &ctx) {
-    complete_current_thread(runtime, ctx);
-}
-
 std::uint32_t g_scene_watch_address = 0u;
 std::uint32_t g_scene_watch_value = 0xFFFFFFFFu;
 // Actual `this` passed to the scene registration method 0x0881C224.
@@ -933,7 +618,7 @@ std::uint32_t g_character_object = 0u;
 // in register_hle()/register_overrides() before the runtime starts.
 features::pad_input::PadInputFeature g_pad_input;
 features::intro_movie::IntroMovieFeature g_intro_movie;
-features::title_screen::TitleScreenFeature g_title_screen;
+features::title_screen::TitleScreenFeature g_title_screen(g_scheduler, g_partitions);
 
 constexpr std::uint32_t kIsolatedReturnSentinel = 0xDEADBEEFu;
 void inspect_ezbind_archive(const std::filesystem::path &host_path,
@@ -972,13 +657,13 @@ void scene_caller_hook(psprecomp::Runtime &runtime,
         for (const std::uint32_t target : trace_pcs) {
             if (dispatch_pc != target) continue;
             static std::uint64_t logged = 0u;
-            if (g_scheduler.now_us >= trace_pcs_from_us && logged++ < 2000u) {
+            if (g_scheduler.now_us() >= trace_pcs_from_us && logged++ < 2000u) {
                 std::uint32_t pad = 0u;
                 if (runtime.memory().contains(0x08D4F6D0u, 4u))
                     pad = runtime.memory().load32(0x08D4F6D0u);
                 std::cerr << "[tow2-pc] pc=" << psprecomp::hex32(dispatch_pc)
                           << " uid=" << thread_uid
-                          << " t_us=" << g_scheduler.now_us
+                          << " t_us=" << g_scheduler.now_us()
                           << " ra=" << psprecomp::hex32(ctx.gpr[31])
                           << " a0=" << psprecomp::hex32(ctx.gpr[4])
                           << " a1=" << psprecomp::hex32(ctx.gpr[5])
@@ -1013,7 +698,7 @@ void scene_caller_hook(psprecomp::Runtime &runtime,
             if (logged++ < 400u) {
                 std::cerr << "[tow2-ra] pc=" << psprecomp::hex32(dispatch_pc)
                           << " uid=" << thread_uid
-                          << " t_us=" << g_scheduler.now_us
+                          << " t_us=" << g_scheduler.now_us()
                           << " ra=" << psprecomp::hex32(ctx.gpr[31])
                           << " a0=" << psprecomp::hex32(ctx.gpr[4])
                           << " a1=" << psprecomp::hex32(ctx.gpr[5])
@@ -1079,7 +764,7 @@ void scene_caller_hook(psprecomp::Runtime &runtime,
                           << " pc=" << psprecomp::hex32(dispatch_pc)
                           << " calls=" << seen
                           << " uid=" << thread_uid
-                          << " t_us=" << g_scheduler.now_us
+                          << " t_us=" << g_scheduler.now_us()
                           << " ra=" << psprecomp::hex32(ctx.gpr[31])
                           << " a1=" << psprecomp::hex32(ctx.gpr[5])
                           << " a2=" << psprecomp::hex32(ctx.gpr[6])
@@ -1110,7 +795,7 @@ void scene_caller_hook(psprecomp::Runtime &runtime,
         return static_cast<std::uint64_t>(std::strtoull(second + 1, nullptr, 0));
     }();
     if (trace_uid >= 0 && thread_uid == trace_uid &&
-        g_scheduler.now_us >= trace_uid_from_us) {
+        g_scheduler.now_us() >= trace_uid_from_us) {
         static std::uint64_t logged = 0u;
         if (logged++ < trace_uid_count) {
             std::uint32_t pad = 0u;
@@ -1118,7 +803,7 @@ void scene_caller_hook(psprecomp::Runtime &runtime,
                 pad = runtime.memory().load32(0x08D4F6D0u);
             std::cerr << "[tow2-uid] pc=" << psprecomp::hex32(dispatch_pc)
                       << " uid=" << thread_uid
-                      << " t_us=" << g_scheduler.now_us
+                      << " t_us=" << g_scheduler.now_us()
                       << " ra=" << psprecomp::hex32(ctx.gpr[31])
                       << " a0=" << psprecomp::hex32(ctx.gpr[4])
                       << " a1=" << psprecomp::hex32(ctx.gpr[5])
@@ -1213,7 +898,7 @@ void scene_caller_hook(psprecomp::Runtime &runtime,
                   << " caller=" << psprecomp::hex32(caller)
                   << " uid=" << thread_uid
                   << " frame=" << g_present_count
-                  << " t_us=" << g_scheduler.now_us << "\n";
+                  << " t_us=" << g_scheduler.now_us() << "\n";
         if (path.rfind("TitleArchive/", 0) == 0) {
             static bool dumped = false;
             if (!dumped) {
@@ -1613,9 +1298,9 @@ void scene_watch_hook(psprecomp::Runtime &runtime,
     }();
     if (dispatch_pc == 0x08A59C10u) {
         std::cerr << "[tow2-open-ret] v0=" << psprecomp::hex32(ctx.gpr[2])
-                  << " t_us=" << g_scheduler.now_us << "\n";
+                  << " t_us=" << g_scheduler.now_us() << "\n";
     }
-    if (!trace_ret.empty() && g_scheduler.now_us >= trace_ret_from_us) {
+    if (!trace_ret.empty() && g_scheduler.now_us() >= trace_ret_from_us) {
         const std::uint32_t value = ctx.gpr[2];
         for (const std::uint32_t target : trace_ret) {
             if (value != target) continue;
@@ -1689,7 +1374,7 @@ void chained_call_pre_hook(psprecomp::Runtime &,
             std::cerr << "[tow2-chain-from] target="
                       << psprecomp::hex32(target_pc)
                       << " ra=" << psprecomp::hex32(ctx.gpr[31])
-                      << " t_us=" << g_scheduler.now_us
+                      << " t_us=" << g_scheduler.now_us()
                       << " a0=" << psprecomp::hex32(ctx.gpr[4])
                       << " a1=" << psprecomp::hex32(ctx.gpr[5])
                       << " a2=" << psprecomp::hex32(ctx.gpr[6])
@@ -1741,7 +1426,7 @@ void chained_call_return_hook(psprecomp::Runtime &,
             return static_cast<std::uint64_t>(std::strtoull(text, nullptr, 0));
         return std::uint64_t{0u};
     }();
-    if (trace_ret.empty() || g_scheduler.now_us < from_us) return;
+    if (trace_ret.empty() || g_scheduler.now_us() < from_us) return;
     const std::uint32_t value = ctx.gpr[2];
     for (const std::uint32_t target : trace_ret) {
         if (value != target) continue;
@@ -1785,11 +1470,11 @@ void fire_ge_callback(psprecomp::Runtime &runtime,
                   << " pc=" << psprecomp::hex32(callback_ctx.pc) << "\n";
     }
     if (tow2::env_present("PSPRECOMP_TOW2_GE_CB_DIAG") &&
-        g_scheduler.now_us >= 10000000u) {
+        g_scheduler.now_us() >= 10000000u) {
         std::uint32_t flag = 0u;
         if (runtime.memory().contains(0x09FA3DF0u, 4u))
             flag = runtime.memory().load32(0x09FA3DF0u);
-        std::cerr << "[tow2-ge-cb] t_us=" << g_scheduler.now_us
+        std::cerr << "[tow2-ge-cb] t_us=" << g_scheduler.now_us()
                   << " call=" << g_ge_callback_calls
                   << " ok=" << (ok ? 1 : 0)
                   << " func=" << psprecomp::hex32(g_ge_callback_func)
@@ -1891,277 +1576,16 @@ void dump_tow2_ge_list(psprecomp::Runtime &rt, std::uint32_t address,
     std::cerr << "\n";
 }
 
-void signal_sleep_semaphore_for_vblank() {
-    if (g_sleep_semaphore_uid < 0) return;
-    const auto semaphore = g_semaphores.find(g_sleep_semaphore_uid);
-    if (semaphore == g_semaphores.end() || semaphore->second.waiters.empty()) return;
-    // PSP semaphore queues are priority-ordered: wake the highest-priority
-    // waiter, not the oldest. FIFO here woke user_main (priority 63) before the
-    // title mount thread (priority 17) and re-entered it out of order.
-    std::size_t best = 0;
-    int best_priority = std::numeric_limits<int>::max();
-    const bool hold_main = g_title_screen.mount_thread_uid() >= 0 &&
-        tow2::env_present("PSPRECOMP_TOW2_HOLD_MAIN_SEMA");
-    for (std::size_t i = 0; i < semaphore->second.waiters.size(); ++i) {
-        const auto thread =
-            g_scheduler.threads.find(semaphore->second.waiters[i].uid);
-        if (hold_main && thread != g_scheduler.threads.end() &&
-            thread->second.name == "user_main") {
-            continue;
-        }
-        const int priority = thread == g_scheduler.threads.end()
-            ? std::numeric_limits<int>::max()
-            : static_cast<int>(thread->second.priority);
-        if (priority < best_priority) {
-            best_priority = priority;
-            best = i;
-        }
-    }
-    if (best_priority == std::numeric_limits<int>::max()) return;
-    SemaphoreWaiter waiter = semaphore->second.waiters[best];
-    semaphore->second.waiters.erase(semaphore->second.waiters.begin() +
-                                    static_cast<std::ptrdiff_t>(best));
-    psprecomp::AllegrexContext context = waiter.context;
-    context.set_gpr(2, 0u);
-    enqueue_thread(waiter.uid, context);
-}
-
 void starvation_preempt(psprecomp::Runtime &runtime, psprecomp::AllegrexContext &ctx) {
-    (void)runtime;
     // Approximate execution-driven time and model the vblank/timer signal the
     // title's SleepSema wait depends on.
     static const bool vblank_sema =
         !tow2::env_present("PSPRECOMP_TOW2_NO_VBLANK_SEMA");
     if (vblank_sema) {
-        g_scheduler.now_us += 5000u;
-        if (g_scheduler.now_us >= g_next_vblank_us) {
-            g_next_vblank_us = g_scheduler.now_us + 16683u;
-            signal_sleep_semaphore_for_vblank();
-        }
+        g_scheduler.advance_time(5000u);
+        g_kernel.handle_vblank_tick(g_scheduler, g_title_screen.mount_thread_uid());
     }
-    if (g_scheduler.ready.empty()) return;
-    auto current = g_scheduler.threads.find(g_scheduler.current_uid);
-    if (current == g_scheduler.threads.end() || current->second.state != ThreadState::Running) {
-        return;
-    }
-    // The hook runs at an outer-dispatch boundary, so ctx.pc is exactly the
-    // next instruction. Save it as-is; do not treat it as an HLE return.
-    enqueue_thread(g_scheduler.current_uid, ctx);
-    (void)activate_next_thread(ctx, "timeslice");
-}
-
-bool allocate_thread_stack(psprecomp::Runtime &runtime, std::uint32_t size,
-                           std::uint32_t &top, std::uint32_t &bottom) {
-    top = g_scheduler.next_stack_top & ~0xFFu;
-    if (top < size) return false;
-    bottom = top - size;
-    // The partition arena grows upward; stacks must not descend into it.
-    if (bottom < g_partitions.next_address) return false;
-    if (!runtime.memory().contains(bottom, size)) return false;
-    g_scheduler.next_stack_top = bottom;
-    return true;
-}
-
-void create_thread(psprecomp::Runtime &runtime, psprecomp::AllegrexContext &ctx) {
-    const std::uint32_t name_pointer = ctx.gpr[4];
-    const std::uint32_t entry = ctx.gpr[5];
-    const std::uint32_t priority = ctx.gpr[6];
-    const std::uint32_t requested_stack = ctx.gpr[7];
-    const std::uint32_t attributes = ctx.gpr[8];
-
-    if (requested_stack < 0x200u) {
-        ctx.set_gpr(2, 0x80020194u); // SCE_KERNEL_ERROR_ILLEGAL_STACK_SIZE
-        return;
-    }
-    const std::uint32_t stack_size = (requested_stack + 0xFFu) & ~0xFFu;
-    std::uint32_t stack_top = 0u;
-    std::uint32_t stack_bottom = 0u;
-    if (!allocate_thread_stack(runtime, stack_size, stack_top, stack_bottom)) {
-        ctx.set_gpr(2, 0x80020190u); // SCE_KERNEL_ERROR_NO_MEMORY
-        return;
-    }
-
-    std::string name = "unnamed";
-    if (name_pointer != 0u && runtime.memory().contains(name_pointer, 1u)) {
-        name = runtime.memory().read_c_string(name_pointer, 128u);
-    }
-
-    const std::int32_t uid = g_scheduler.next_uid++;
-    ThreadRecord record{};
-    record.name = std::move(name);
-    record.entry = entry;
-    record.priority = priority;
-    record.stack_size = stack_size;
-    record.attributes = attributes;
-    record.stack_top = stack_top;
-    record.stack_bottom = stack_bottom;
-    record.kernel_context = stack_top - 0x100u;
-    record.state = ThreadState::Created;
-
-    runtime.memory().zero(stack_bottom, stack_size);
-    runtime.memory().store32(stack_bottom, static_cast<std::uint32_t>(uid));
-    runtime.memory().store32(record.kernel_context + 0xC0u, static_cast<std::uint32_t>(uid));
-    runtime.memory().store32(record.kernel_context + 0xC8u, stack_bottom);
-    runtime.memory().store32(record.kernel_context + 0xF8u, 0xFFFFFFFFu);
-    runtime.memory().store32(record.kernel_context + 0xFCu, 0xFFFFFFFFu);
-
-    if (thread_diag()) {
-        std::cerr << "[tow2] create thread uid=" << uid << " name=\"" << record.name
-                  << "\" entry=" << psprecomp::hex32(entry)
-                  << " priority=" << priority
-                  << " stack=" << psprecomp::hex32(stack_bottom) << "-"
-                  << psprecomp::hex32(stack_top) << "\n";
-    }
-
-    g_scheduler.threads.emplace(uid, std::move(record));
-    ctx.set_gpr(2, static_cast<std::uint32_t>(uid));
-}
-
-void start_thread(psprecomp::Runtime &runtime, psprecomp::AllegrexContext &ctx) {
-    const std::int32_t uid = static_cast<std::int32_t>(ctx.gpr[4]);
-    const auto found = g_scheduler.threads.find(uid);
-    if (found == g_scheduler.threads.end()) {
-        ctx.set_gpr(2, 0x80020198u); // UNKNOWN_THID
-        return;
-    }
-    ThreadRecord &thread = found->second;
-    if (thread.state != ThreadState::Created) {
-        ctx.set_gpr(2, 0x800201A4u); // NOT_DORMANT
-        return;
-    }
-
-    const std::uint32_t arg_size = ctx.gpr[5];
-    const std::uint32_t arg_pointer = ctx.gpr[6];
-    std::uint32_t sp = thread.kernel_context;
-
-    psprecomp::AllegrexContext next{};
-    if (arg_pointer != 0u && arg_size != 0u) {
-        if (!runtime.memory().contains(arg_pointer, arg_size)) {
-            ctx.set_gpr(2, 0x800200D3u); // ILLEGAL_ADDR
-            return;
-        }
-        const std::uint32_t aligned_args = (arg_size + 0xFu) & ~0xFu;
-        if (sp < thread.stack_bottom + aligned_args + 64u) {
-            ctx.set_gpr(2, 0x800200D3u);
-            return;
-        }
-        sp -= aligned_args;
-        std::vector<std::uint8_t> arguments(arg_size);
-        runtime.memory().copy_out(arg_pointer, arguments);
-        runtime.memory().copy_in(sp, arguments);
-        next.set_gpr(4, arg_size);
-        next.set_gpr(5, sp);
-    } else {
-        next.set_gpr(4, 0u);
-        next.set_gpr(5, 0u);
-    }
-
-    sp -= 64u; // PSP kernel frame below the argument copy
-    next.set_gpr(26, thread.kernel_context);
-    // The title's newlib uses $k0 as a module context pointer: [k0+4] points
-    // at a module-info block whose +0x37C field is the module UID. Propagate
-    // the same block into each new thread's kernel context so its
-    // _getmodreent() lookup does not fall back with "no reent structure".
-    if (ctx.gpr[26] != 0u && runtime.memory().contains(ctx.gpr[26] + 4u, 4u)) {
-        const std::uint32_t module_info = runtime.memory().load32(ctx.gpr[26] + 4u);
-        if (module_info != 0u)
-            runtime.memory().store32(thread.kernel_context + 4u, module_info);
-    }
-    next.set_gpr(28, ctx.gpr[28]);
-    next.set_gpr(29, sp);
-    next.set_gpr(30, sp);
-    next.set_gpr(31, kThreadReturnPc);
-    next.pc = thread.entry;
-    enqueue_thread(uid, next);
-
-    const std::int32_t caller_uid = g_scheduler.current_uid;
-    const std::uint32_t caller_priority = priority_of(caller_uid);
-
-    if (thread_diag()) {
-        std::cerr << "[tow2] start thread uid=" << uid << " name=\"" << thread.name
-                  << "\" entry=" << psprecomp::hex32(thread.entry)
-                  << " priority=" << thread.priority << " caller=" << caller_uid
-                  << " caller_priority=" << caller_priority << "\n";
-    }
-
-    // Starting a thread only preempts when its numeric PSP priority is
-    // strictly higher. Otherwise it stays ready and runs at the next boundary.
-    if (thread.priority < caller_priority) {
-        psprecomp::AllegrexContext caller = ctx;
-        caller.set_gpr(2, 0u);
-        caller.pc = ctx.gpr[31];
-        enqueue_thread(caller_uid, caller);
-        if (!activate_next_thread(ctx, "start-thread")) ctx.set_gpr(2, 0u);
-    } else {
-        ctx.set_gpr(2, 0u);
-    }
-}
-
-void delay_current_thread(psprecomp::Runtime &runtime, psprecomp::AllegrexContext &ctx,
-                          std::uint32_t microseconds) {
-    (void)runtime;
-    auto current = g_scheduler.threads.find(g_scheduler.current_uid);
-    if (current == g_scheduler.threads.end()) {
-        ctx.set_gpr(2, 0x80020198u);
-        return;
-    }
-    current->second.state = ThreadState::Delayed;
-    current->second.delay_until_us = g_scheduler.now_us + microseconds;
-    current->second.delay_sequence = g_scheduler.next_sequence++;
-
-    psprecomp::AllegrexContext suspended = ctx;
-    suspended.set_gpr(2, 0u);
-    suspended.pc = ctx.gpr[31];
-    current->second.context = suspended;
-
-    if (!activate_next_thread(ctx, "delay")) {
-        // Nobody else is runnable: advancing to this deadline is the only
-        // legal wakeup. Keep the same thread running with the call returned.
-        g_scheduler.now_us = current->second.delay_until_us;
-        current->second.state = ThreadState::Running;
-        ctx.set_gpr(2, 0u);
-    }
-}
-
-void wait_thread_end(psprecomp::Runtime &runtime, psprecomp::AllegrexContext &ctx) {
-    const std::int32_t uid = static_cast<std::int32_t>(ctx.gpr[4]);
-    if (uid == g_scheduler.current_uid) {
-        ctx.set_gpr(2, 0x800201A4u);
-        return;
-    }
-    const auto target = g_scheduler.threads.find(uid);
-    if (target == g_scheduler.threads.end()) {
-        ctx.set_gpr(2, 0x80020198u);
-        return;
-    }
-
-    const std::uint32_t status_pointer = ctx.gpr[5];
-
-    if (target->second.state == ThreadState::Completed) {
-        const std::uint32_t exit_status = target->second.exit_status;
-        if (status_pointer != 0u && runtime.memory().contains(status_pointer, 4u)) {
-            runtime.memory().store32(status_pointer, exit_status);
-        }
-        ctx.set_gpr(2, exit_status);
-        return;
-    }
-
-    auto current = g_scheduler.threads.find(g_scheduler.current_uid);
-    if (current == g_scheduler.threads.end()) {
-        ctx.set_gpr(2, 0x80020198u);
-        return;
-    }
-    current->second.state = ThreadState::Waiting;
-    psprecomp::AllegrexContext suspended = ctx;
-    suspended.set_gpr(2, 0u);
-    suspended.pc = ctx.gpr[31];
-    current->second.context = suspended;
-    g_scheduler.end_waiters[uid].push_back(
-        ThreadWaiter{g_scheduler.current_uid, status_pointer, suspended});
-
-    if (!activate_next_thread(ctx, "wait-thread-end")) {
-        runtime.stop("PSP scheduler deadlock waiting for thread " + std::to_string(uid));
-    }
+    g_scheduler.preempt_current(runtime, ctx);
 }
 
 // Restore the field-scene request that the charmake return path never issues.
@@ -2320,7 +1744,7 @@ void field_scenario_model(psprecomp::Runtime &runtime,
               << " id_after=" << psprecomp::hex32(afterId)
               << " entities " << fieldCountBefore << "->" << fieldCountAfter
               << " entity0=" << psprecomp::hex32(entity0)
-              << " t_us=" << g_scheduler.now_us << "\n";
+              << " t_us=" << g_scheduler.now_us() << "\n";
 }
 
 // Model the field's own actor-list producer with one extra slot.
@@ -2425,402 +1849,39 @@ void field_actor_append_model(psprecomp::Runtime &runtime,
 
 void delete_thread(psprecomp::Runtime &runtime, psprecomp::AllegrexContext &ctx) {
     const std::int32_t uid = static_cast<std::int32_t>(ctx.gpr[4]);
-    if (uid == g_scheduler.current_uid) {
+    if (uid == g_scheduler.current_uid()) {
         // sceKernelDeleteThread is specified for other (dormant) threads, but
         // some titles use it as an exit path. Preserve that behavior.
-        complete_current_thread(runtime, ctx);
+        g_scheduler.complete_current_thread(runtime, ctx);
         return;
     }
-    const auto target = g_scheduler.threads.find(uid);
-    if (target == g_scheduler.threads.end()) {
+    const Scheduler::ThreadRecord *target = g_scheduler.find_thread(uid);
+    if (target == nullptr) {
         ctx.set_gpr(2, 0x80020198u); // UNKNOWN_THID
         return;
     }
 
-    g_intro_movie.note_thread_deleted(runtime, ctx, target->second.name);
+    // Copy the fields used by diagnostics/features before running callbacks:
+    // the title handoff spawns threads and can rehash the thread table.
+    const std::string name = target->name;
+    const std::uint32_t pc = target->context.pc;
+    g_intro_movie.note_thread_deleted(runtime, ctx, name);
     if (thread_diag()) {
-        std::cerr << "[tow2] delete thread uid=" << uid << " name=\""
-                  << target->second.name << "\" pc="
-                  << psprecomp::hex32(target->second.context.pc) << "\n";
+        std::cerr << "[tow2] delete thread uid=" << uid << " name=\"" << name
+                  << "\" pc=" << psprecomp::hex32(pc) << "\n";
     }
     // Title-screen handoff: the module checks PSPRECOMP_TOW2_TITLE_TRIGGER
     // itself and does nothing for ordinary thread deletions.
-    if (target->second.name == "soundThread") {
-        g_title_screen.on_sound_thread_deleted(runtime, ctx);
-    }
-
-    // The target must not be scheduled again, even if the caller skipped
-    // WaitThreadEnd (the media EOF path does exactly that).
-    g_scheduler.ready.erase(
-        std::remove_if(g_scheduler.ready.begin(), g_scheduler.ready.end(),
-                       [uid](const ReadyEntry &entry) { return entry.uid == uid; }),
-        g_scheduler.ready.end());
-
-    // Serve anyone already waiting for the target's exit before dropping it.
-    if (const auto waiters = g_scheduler.end_waiters.find(uid);
-        waiters != g_scheduler.end_waiters.end()) {
-        for (ThreadWaiter &waiter : waiters->second) {
-            waiter.context.set_gpr(2, target->second.exit_status);
-            if (waiter.status_pointer != 0u &&
-                runtime.memory().contains(waiter.status_pointer, 4u)) {
-                runtime.memory().store32(waiter.status_pointer,
-                                         target->second.exit_status);
-            }
-            enqueue_thread(waiter.uid, waiter.context);
-        }
-        g_scheduler.end_waiters.erase(waiters);
-    }
-
-    g_scheduler.threads.erase(target);
-    ctx.set_gpr(2, 0u);
-}
-
-void create_event_flag(psprecomp::Runtime &runtime, psprecomp::AllegrexContext &ctx) {
-    const std::uint32_t name_pointer = ctx.gpr[4];
-    const std::uint32_t initial = ctx.gpr[6];
-    std::string name = "event";
-    if (name_pointer != 0u && runtime.memory().contains(name_pointer, 1u)) {
-        name = runtime.memory().read_c_string(name_pointer, 128u);
-    }
-    const std::int32_t uid = g_next_event_flag_uid++;
-    EventFlagRecord record{};
-    record.name = std::move(name);
-    record.pattern = initial;
-    g_event_flags.emplace(uid, std::move(record));
-    if (thread_diag()) {
-        std::cerr << "[tow2] create event flag uid=" << uid << " name=\""
-                  << g_event_flags[uid].name << "\" pattern="
-                  << psprecomp::hex32(initial) << "\n";
-    }
-    ctx.set_gpr(2, static_cast<std::uint32_t>(uid));
-}
-
-bool event_flag_satisfied(std::uint32_t pattern, const EventFlagWaiter &waiter) {
-    const bool and_mode = (waiter.mode & 1u) != 0u;
-    return and_mode ? ((pattern & waiter.bits) == waiter.bits)
-                    : ((pattern & waiter.bits) != 0u);
-}
-
-void wake_event_flag_waiters(psprecomp::Runtime &runtime, EventFlagRecord &flag) {
-    auto waiter = flag.waiters.begin();
-    while (waiter != flag.waiters.end()) {
-        if (!event_flag_satisfied(flag.pattern, *waiter)) {
-            ++waiter;
-            continue;
-        }
-        if (waiter->output_pointer != 0u &&
-            runtime.memory().contains(waiter->output_pointer, 4u)) {
-            runtime.memory().store32(waiter->output_pointer, flag.pattern);
-        }
-        if ((waiter->mode & 0x20u) != 0u) flag.pattern &= ~waiter->bits; // WAITCLEAR
-        else if ((waiter->mode & 0x10u) != 0u) flag.pattern = 0u;         // WAITCLEARALL
-        psprecomp::AllegrexContext context = waiter->context;
-        context.set_gpr(2, 0u);
-        enqueue_thread(waiter->uid, context);
-        waiter = flag.waiters.erase(waiter);
-    }
-}
-
-bool signal_named_event_flag(psprecomp::Runtime &runtime, const std::string &name,
-                             std::uint32_t bits) {
-    for (auto &[uid, flag] : g_event_flags) {
-        (void)uid;
-        if (flag.name != name) continue;
-        flag.pattern |= bits;
-        wake_event_flag_waiters(runtime, flag);
-        if (sound_diag()) {
-            std::cerr << "[tow2-sound] signal \"" << name << "\" bits="
-                      << psprecomp::hex32(bits) << " pattern="
-                      << psprecomp::hex32(flag.pattern) << "\n";
-        }
-        return true;
-    }
-    return false;
-}
-
-bool reset_named_event_flag(psprecomp::Runtime &runtime, const std::string &name,
-                            std::uint32_t pattern) {
-    for (auto &[uid, flag] : g_event_flags) {
-        (void)uid;
-        if (flag.name != name) continue;
-        flag.pattern = pattern;
-        wake_event_flag_waiters(runtime, flag);
-        if (sound_diag()) {
-            std::cerr << "[tow2-sound] reset \"" << name << "\" pattern="
-                      << psprecomp::hex32(flag.pattern) << "\n";
-        }
-        return true;
-    }
-    return false;
-}
-
-void evf_log(const char *op, std::uint32_t uid, const EventFlagRecord &flag,
-             std::uint32_t bits, std::uint32_t mode) {
-    if (!sound_diag()) return;
-    // Sets/clears are noisy; focus on the waits/polls.
-    if (op[0] != 'w' && op[0] != 'p') return;
-    const bool interesting =
-        flag.name == "control_waitFlag" || flag.name == "cSoundEffect" ||
-        flag.name == "cSoundMusic" || flag.name == "cSoundVoice" ||
-        flag.name == "cOnMediaStream";
-    if (!interesting) return;
-    if (!g_intro_movie.video_eof() && flag.name != "control_waitFlag") return;
-    static std::unordered_map<std::string, std::uint32_t> counts;
-    auto &count = counts[flag.name];
-    if (count >= 20u) return;
-    ++count;
-    std::cerr << "[tow2-sound] " << op << " uid=" << uid
-              << " name=\"" << flag.name << "\" bits=" << psprecomp::hex32(bits)
-              << " mode=" << psprecomp::hex32(mode)
-              << " pattern=" << psprecomp::hex32(flag.pattern) << "\n";
-}
-
-void set_event_flag(psprecomp::Runtime &runtime, psprecomp::AllegrexContext &ctx) {
-    const std::int32_t uid = static_cast<std::int32_t>(ctx.gpr[4]);
-    const auto flag = g_event_flags.find(uid);
-    if (flag == g_event_flags.end()) {
-        ctx.set_gpr(2, 0x8002019Au);
-        return;
-    }
-    flag->second.pattern |= ctx.gpr[5];
-    evf_log("set", static_cast<std::uint32_t>(uid), flag->second, ctx.gpr[5], 0u);
-    if (sound_diag() && flag->second.name == "cOnMediaStream") {
-        static std::uint32_t logs = 0u;
-        if (logs++ < 200u) {
-            const auto current = g_scheduler.threads.find(g_scheduler.current_uid);
-            std::cerr << "[tow2-sound] cOnMediaStream set bits="
-                      << psprecomp::hex32(ctx.gpr[5])
-                      << " ra=" << psprecomp::hex32(ctx.gpr[31])
-                      << " uid=" << g_scheduler.current_uid << " thread=\""
-                      << (current != g_scheduler.threads.end() ? current->second.name : "?")
-                      << "\" pattern=" << psprecomp::hex32(flag->second.pattern) << "\n";
+    if (name == "soundThread") {
+        const bool mount_started =
+            g_title_screen.on_sound_thread_deleted(runtime, ctx);
+        if (mount_started &&
+            tow2::env_present("PSPRECOMP_TOW2_DRIVE_CONTAINER")) {
+            g_drive_container_countdown = 20000;
         }
     }
-    wake_event_flag_waiters(runtime, flag->second);
-    ctx.set_gpr(2, 0u);
-}
 
-void clear_event_flag(psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
-    const std::int32_t uid = static_cast<std::int32_t>(ctx.gpr[4]);
-    const auto flag = g_event_flags.find(uid);
-    if (flag == g_event_flags.end()) {
-        ctx.set_gpr(2, 0x8002019Au);
-        return;
-    }
-    flag->second.pattern &= ~ctx.gpr[5];
-    evf_log("clear", static_cast<std::uint32_t>(uid), flag->second, ctx.gpr[5], 0u);
-    ctx.set_gpr(2, 0u);
-}
-
-void wait_event_flag(psprecomp::Runtime &runtime, psprecomp::AllegrexContext &ctx) {
-    const std::int32_t uid = static_cast<std::int32_t>(ctx.gpr[4]);
-    const auto flag = g_event_flags.find(uid);
-    if (flag == g_event_flags.end()) {
-        ctx.set_gpr(2, 0x8002019Au);
-        return;
-    }
-    EventFlagWaiter waiter{};
-    waiter.uid = g_scheduler.current_uid;
-    waiter.bits = ctx.gpr[5];
-    waiter.mode = ctx.gpr[6];
-    waiter.output_pointer = ctx.gpr[7];
-    evf_log("wait", static_cast<std::uint32_t>(uid), flag->second, ctx.gpr[5], ctx.gpr[6]);
-    if (event_flag_satisfied(flag->second.pattern, waiter)) {
-        if (waiter.output_pointer != 0u &&
-            runtime.memory().contains(waiter.output_pointer, 4u)) {
-            runtime.memory().store32(waiter.output_pointer, flag->second.pattern);
-        }
-        if ((waiter.mode & 0x20u) != 0u) flag->second.pattern &= ~waiter.bits;
-        else if ((waiter.mode & 0x10u) != 0u) flag->second.pattern = 0u;
-        ctx.set_gpr(2, 0u);
-        return;
-    }
-
-    auto current = g_scheduler.threads.find(g_scheduler.current_uid);
-    if (current == g_scheduler.threads.end()) {
-        ctx.set_gpr(2, 0x80020198u);
-        return;
-    }
-    current->second.state = ThreadState::Waiting;
-    psprecomp::AllegrexContext suspended = ctx;
-    suspended.set_gpr(2, 0u);
-    suspended.pc = ctx.gpr[31];
-    current->second.context = suspended;
-    waiter.context = suspended;
-    flag->second.waiters.push_back(waiter);
-    if (!activate_next_thread(ctx, "wait-event-flag")) {
-        runtime.stop("PSP scheduler deadlock waiting for event flag " +
-                     std::to_string(uid));
-    }
-}
-
-void poll_event_flag(psprecomp::Runtime &runtime, psprecomp::AllegrexContext &ctx) {
-    const std::int32_t uid = static_cast<std::int32_t>(ctx.gpr[4]);
-    const std::uint32_t bits = ctx.gpr[5];
-    const std::uint32_t mode = ctx.gpr[6];
-    const std::uint32_t out_pointer = ctx.gpr[7];
-    const auto flag = g_event_flags.find(uid);
-    if (flag == g_event_flags.end()) {
-        ctx.set_gpr(2, 0x8002019Au);
-        return;
-    }
-    if (bits == 0u) {
-        ctx.set_gpr(2, 0x800201B1u); // EVF_ILPAT
-        return;
-    }
-    EventFlagWaiter waiter{};
-    waiter.bits = bits;
-    waiter.mode = mode;
-    evf_log("poll", static_cast<std::uint32_t>(uid), flag->second, bits, mode);
-    if (sound_diag() && flag->second.name == "cOnMediaStream") {
-        static bool first_object = true;
-        static bool eof_object = false;
-        const std::uint32_t object = ctx.gpr[18];
-        if ((first_object || (g_intro_movie.video_eof() && !eof_object)) &&
-            object != 0u && runtime.memory().contains(object, 0x30u)) {
-            std::cerr << "[tow2-sound] stream object=" << psprecomp::hex32(object)
-                      << " +00=" << psprecomp::hex32(runtime.memory().load32(object + 0x00u))
-                      << " +04=" << psprecomp::hex32(runtime.memory().load32(object + 0x04u))
-                      << " +08=" << psprecomp::hex32(runtime.memory().load32(object + 0x08u))
-                      << " +0C=" << psprecomp::hex32(runtime.memory().load32(object + 0x0Cu))
-                      << " +10=" << psprecomp::hex32(runtime.memory().load32(object + 0x10u))
-                      << " +14=" << psprecomp::hex32(runtime.memory().load32(object + 0x14u))
-                      << " +18=" << psprecomp::hex32(runtime.memory().load32(object + 0x18u))
-                      << " +1C=" << psprecomp::hex32(runtime.memory().load32(object + 0x1Cu))
-                      << " +20=" << psprecomp::hex32(runtime.memory().load32(object + 0x20u))
-                      << " +24=" << psprecomp::hex32(runtime.memory().load32(object + 0x24u))
-                      << " +28=" << psprecomp::hex32(runtime.memory().load32(object + 0x28u))
-                      << " +2C=" << psprecomp::hex32(runtime.memory().load32(object + 0x2Cu))
-                      << "\n";
-            first_object = false;
-            if (g_intro_movie.video_eof()) eof_object = true;
-        }
-    }
-    if (sound_diag() && g_intro_movie.video_eof() && flag->second.name == "cOnMediaStream") {
-        static std::uint32_t logs = 0u;
-        if (logs++ < 100u) {
-            const auto current = g_scheduler.threads.find(g_scheduler.current_uid);
-            std::cerr << "[tow2-sound] cOnMediaStream poll bits="
-                      << psprecomp::hex32(bits) << " mode=" << psprecomp::hex32(mode)
-                      << " ra=" << psprecomp::hex32(ctx.gpr[31])
-                      << " uid=" << g_scheduler.current_uid << " thread=\""
-                      << (current != g_scheduler.threads.end() ? current->second.name : "?")
-                      << "\" pattern=" << psprecomp::hex32(flag->second.pattern) << "\n";
-        }
-    }
-    // Diagnostic: some media consumers clear the event bits on the first poll
-    // and then keep polling. Re-publish the event while probing the title gate.
-    if (tow2::env_present("PSPRECOMP_TOW2_FORCE_MEDIA_EVENTS") &&
-        g_intro_movie.video_eof() && flag->second.name == "cOnMediaStream" && bits == 0x0Fu) {
-        flag->second.pattern |= 0x0Fu;
-    }
-    if (!event_flag_satisfied(flag->second.pattern, waiter)) {
-        if (out_pointer != 0u && runtime.memory().contains(out_pointer, 4u)) {
-            runtime.memory().store32(out_pointer, flag->second.pattern);
-        }
-        ctx.set_gpr(2, 0x800201AFu); // EVF_COND (poll did not match)
-        return;
-    }
-    if (out_pointer != 0u && runtime.memory().contains(out_pointer, 4u)) {
-        runtime.memory().store32(out_pointer, flag->second.pattern);
-    }
-    if ((mode & 0x20u) != 0u) flag->second.pattern &= ~bits;
-    else if ((mode & 0x10u) != 0u) flag->second.pattern = 0u;
-    ctx.set_gpr(2, 0u);
-}
-
-void refer_event_flag_status(psprecomp::Runtime &runtime, psprecomp::AllegrexContext &ctx) {
-    const std::int32_t uid = static_cast<std::int32_t>(ctx.gpr[4]);
-    const std::uint32_t status_pointer = ctx.gpr[5];
-    const auto flag = g_event_flags.find(uid);
-    if (flag == g_event_flags.end() ||
-        status_pointer == 0u ||
-        !runtime.memory().contains(status_pointer, 52u)) {
-        ctx.set_gpr(2, 0x80020132u); // SCE_KERNEL_ERROR_UNKNOWN_EVFID
-        return;
-    }
-    runtime.memory().zero(status_pointer, 52u);
-    runtime.memory().store32(status_pointer + 0u, 52u);
-    std::string name = flag->second.name;
-    if (name.size() > 31u) name.resize(31u);
-    if (!name.empty()) {
-        std::vector<std::uint8_t> bytes(name.begin(), name.end());
-        runtime.memory().copy_in(status_pointer + 4u, bytes);
-    }
-    runtime.memory().store32(status_pointer + 36u, 0u);
-    runtime.memory().store32(status_pointer + 40u, flag->second.pattern);
-    runtime.memory().store32(status_pointer + 44u, flag->second.pattern);
-    runtime.memory().store32(status_pointer + 48u,
-                             static_cast<std::uint32_t>(flag->second.waiters.size()));
-    ctx.set_gpr(2, 0u);
-}
-
-void delete_event_flag(psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
-    const std::int32_t uid = static_cast<std::int32_t>(ctx.gpr[4]);
-    const auto flag = g_event_flags.find(uid);
-    if (flag == g_event_flags.end()) {
-        ctx.set_gpr(2, 0x8002019Au);
-        return;
-    }
-    for (EventFlagWaiter &waiter : flag->second.waiters) {
-        psprecomp::AllegrexContext context = waiter.context;
-        context.set_gpr(2, 0x800201A7u);
-        enqueue_thread(waiter.uid, context);
-    }
-    g_event_flags.erase(flag);
-    ctx.set_gpr(2, 0u);
-}
-
-void sleep_thread(psprecomp::Runtime &runtime, psprecomp::AllegrexContext &ctx) {
-    auto current = g_scheduler.threads.find(g_scheduler.current_uid);
-    if (current == g_scheduler.threads.end()) {
-        ctx.set_gpr(2, 0x80020198u);
-        return;
-    }
-    static std::uint64_t sleeps = 0u;
-    ++sleeps;
-    if (tow2::env_present("PSPRECOMP_TOW2_SCHED_DIAG") &&
-        g_scheduler.current_uid == 1 && sleeps < 400u) {
-        std::cerr << "[tow2-sched] sleep uid=" << g_scheduler.current_uid
-                  << " name=\"" << current->second.name << "\""
-                  << " ra=" << psprecomp::hex32(ctx.gpr[31])
-                  << " total=" << sleeps << "\n";
-    }
-    current->second.state = ThreadState::Sleeping;
-    psprecomp::AllegrexContext suspended = ctx;
-    suspended.set_gpr(2, 0u);
-    suspended.pc = ctx.gpr[31];
-    current->second.context = suspended;
-    if (!activate_next_thread(ctx, "sleep-thread")) {
-        runtime.stop("All PSP threads are sleeping");
-    }
-}
-
-void wakeup_thread(psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
-    std::int32_t uid = static_cast<std::int32_t>(ctx.gpr[4]);
-    if (uid == 0) uid = g_scheduler.current_uid;
-    const auto thread = g_scheduler.threads.find(uid);
-    if (thread == g_scheduler.threads.end()) {
-        ctx.set_gpr(2, 0x80020198u);
-        return;
-    }
-    if (thread->second.state != ThreadState::Sleeping) {
-        ctx.set_gpr(2, 0x800201A2u);
-        return;
-    }
-    static std::uint64_t wakeups = 0u;
-    ++wakeups;
-    if (tow2::env_present("PSPRECOMP_TOW2_SCHED_DIAG") &&
-        wakeups < 400u) {
-        std::cerr << "[tow2-sched] wakeup uid=" << uid
-                  << " name=\"" << thread->second.name << "\""
-                  << " ra=" << psprecomp::hex32(ctx.gpr[31])
-                  << " stub=" << psprecomp::hex32(psprecomp::runtime_dispatch_pc())
-                  << " total=" << wakeups << "\n";
-    }
-    psprecomp::AllegrexContext context = thread->second.context;
-    context.set_gpr(2, 0u);
-    enqueue_thread(uid, context);
+    g_scheduler.remove_thread(runtime, uid);
     ctx.set_gpr(2, 0u);
 }
 
@@ -2949,7 +2010,7 @@ void io_open(psprecomp::Runtime &runtime, psprecomp::AllegrexContext &ctx) {
     if (file_diag() && fd >= 0) {
         std::cerr << "[tow2][io] open-ra fd=" << fd
                   << " ra=" << psprecomp::hex32(ctx.gpr[31])
-                  << " uid=" << g_scheduler.current_uid
+                  << " uid=" << g_scheduler.current_uid()
                   << " path=\"" << path << "\"\n";
     }
 }
@@ -3016,9 +2077,9 @@ std::int32_t read_host_file(psprecomp::Runtime &runtime, std::int32_t fd,
                   << " bytes=" << got << " buf="
                   << psprecomp::hex32(buffer) << " head=\"" << head
                   << "\" path=\"" << handle->second.psp_path
-                  << "\" t_us=" << g_scheduler.now_us
+                  << "\" t_us=" << g_scheduler.now_us()
                   << " ra=" << psprecomp::hex32(caller_ra)
-                  << " uid=" << g_scheduler.current_uid << "\n";
+                  << " uid=" << g_scheduler.current_uid() << "\n";
         if (got >= 2000000u) g_charmake_archive_loaded = true;
         g_title_screen.note_title_archive_loaded(
             buffer, static_cast<std::uint32_t>(got));
@@ -3035,14 +2096,15 @@ std::int32_t read_host_file(psprecomp::Runtime &runtime, std::int32_t fd,
         }
     }
     if (file_diag() && g_read_diag_count < 24u) {        ++g_read_diag_count;
-        const auto current = g_scheduler.threads.find(g_scheduler.current_uid);
+        const Scheduler::ThreadRecord *current =
+            g_scheduler.find_thread(g_scheduler.current_uid());
         std::cerr << "[tow2][io] read fd=" << fd << " request=" << size
                   << (device ? " sectors" : " bytes")
                   << " bytes=" << got << " pos=" << handle->second.position
                   << " buf=" << psprecomp::hex32(buffer)
                   << " ra=" << psprecomp::hex32(caller_ra)
-                  << " uid=" << g_scheduler.current_uid
-                  << " name=\"" << (current != g_scheduler.threads.end() ? current->second.name : "?")
+                  << " uid=" << g_scheduler.current_uid()
+                  << " name=\"" << (current != nullptr ? current->name : "?")
                   << "\" path=\"" << handle->second.psp_path << "\"\n";
     }
     if (device)
@@ -3572,7 +2634,7 @@ void font_get_glyph(psprecomp::Runtime &runtime, psprecomp::AllegrexContext &ctx
     HostGlyph glyph;
     rasterize_host_glyph(ctx.gpr[5] & 0xFFFFu, g_font_pixel_height, glyph);
     if (tow2::env_present("PSPRECOMP_TOW2_LIBFONT_DIAG") &&
-        g_scheduler.now_us > 25000000u) {
+        g_scheduler.now_us() > 25000000u) {
         static std::uint32_t logged = 0u;
         if (logged++ < 64u) {
             std::size_t ink = 0u;
@@ -3678,505 +2740,20 @@ void get_system_param_string(psprecomp::Runtime &runtime, psprecomp::AllegrexCon
     ctx.set_gpr(2, 0u);
 }
 
-void create_mbx(psprecomp::Runtime &runtime, psprecomp::AllegrexContext &ctx) {
-    const std::uint32_t name_pointer = ctx.gpr[4];
-    std::string name = "mbx";
-    if (name_pointer != 0u && runtime.memory().contains(name_pointer, 1u)) {
-        name = runtime.memory().read_c_string(name_pointer, 128u);
-    }
-    const std::int32_t uid = g_next_mbx_uid++;
-    MbxRecord record{};
-    record.name = std::move(name);
-    g_mbxs.emplace(uid, std::move(record));
-    if (thread_diag()) {
-        std::cerr << "[tow2] create mbx uid=" << uid << " name=\""
-                  << g_mbxs[uid].name << "\"\n";
-    }
-    ctx.set_gpr(2, static_cast<std::uint32_t>(uid));
-}
-
-void send_mbx(psprecomp::Runtime &runtime, psprecomp::AllegrexContext &ctx) {
-    const std::int32_t uid = static_cast<std::int32_t>(ctx.gpr[4]);
-    const std::uint32_t message = ctx.gpr[5];
-    const auto mbx = g_mbxs.find(uid);
-    if (mbx == g_mbxs.end()) {
-        ctx.set_gpr(2, 0x8002019Bu);
-        return;
-    }
-    if (!mbx->second.waiters.empty()) {
-        MbxWaiter waiter = mbx->second.waiters.front();
-        mbx->second.waiters.erase(mbx->second.waiters.begin());
-        if (waiter.output_pointer != 0u &&
-            runtime.memory().contains(waiter.output_pointer, 4u)) {
-            runtime.memory().store32(waiter.output_pointer, message);
-        }
-        psprecomp::AllegrexContext context = waiter.context;
-        context.set_gpr(2, 0u);
-        enqueue_thread(waiter.uid, context);
-    } else {
-        mbx->second.messages.push_back(message);
-    }
-    ctx.set_gpr(2, 0u);
-}
-
-void receive_mbx(psprecomp::Runtime &runtime, psprecomp::AllegrexContext &ctx) {
-    const std::int32_t uid = static_cast<std::int32_t>(ctx.gpr[4]);
-    const std::uint32_t output_pointer = ctx.gpr[5];
-    const auto mbx = g_mbxs.find(uid);
-    if (mbx == g_mbxs.end()) {
-        ctx.set_gpr(2, 0x8002019Bu);
-        return;
-    }
-    if (!mbx->second.messages.empty()) {
-        const std::uint32_t message = mbx->second.messages.front();
-        mbx->second.messages.pop_front();
-        if (output_pointer != 0u && runtime.memory().contains(output_pointer, 4u)) {
-            runtime.memory().store32(output_pointer, message);
-        }
-        ctx.set_gpr(2, 0u);
-        return;
-    }
-
-    const std::uint32_t timeout_pointer = ctx.gpr[6];
-    if (timeout_pointer != 0u && runtime.memory().contains(timeout_pointer, 4u) &&
-        runtime.memory().load32(timeout_pointer) == 0u) {
-        ctx.set_gpr(2, 0x800201A8u); // MBOX_EMPTY for a zero timeout
-        return;
-    }
-
-    auto current = g_scheduler.threads.find(g_scheduler.current_uid);
-    if (current == g_scheduler.threads.end()) {
-        ctx.set_gpr(2, 0x80020198u);
-        return;
-    }
-    current->second.state = ThreadState::Waiting;
-    psprecomp::AllegrexContext suspended = ctx;
-    suspended.set_gpr(2, 0u);
-    suspended.pc = ctx.gpr[31];
-    current->second.context = suspended;
-    mbx->second.waiters.push_back(MbxWaiter{g_scheduler.current_uid, output_pointer,
-                                            suspended});
-    if (!activate_next_thread(ctx, "receive-mbx")) {
-        runtime.stop("PSP scheduler deadlock waiting for mailbox " + std::to_string(uid));
-    }
-}
-
-void poll_mbx(psprecomp::Runtime &runtime, psprecomp::AllegrexContext &ctx) {
-    const std::int32_t uid = static_cast<std::int32_t>(ctx.gpr[4]);
-    const std::uint32_t output_pointer = ctx.gpr[5];
-    const auto mbx = g_mbxs.find(uid);
-    if (mbx == g_mbxs.end()) {
-        ctx.set_gpr(2, 0x8002019Bu);
-        return;
-    }
-    if (mbx->second.messages.empty()) {
-        ctx.set_gpr(2, 0x800201A8u);
-        return;
-    }
-    const std::uint32_t message = mbx->second.messages.front();
-    mbx->second.messages.pop_front();
-    if (output_pointer != 0u && runtime.memory().contains(output_pointer, 4u)) {
-        runtime.memory().store32(output_pointer, message);
-    }
-    ctx.set_gpr(2, 0u);
-}
-
-void delete_mbx(psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
-    const std::int32_t uid = static_cast<std::int32_t>(ctx.gpr[4]);
-    const auto mbx = g_mbxs.find(uid);
-    if (mbx == g_mbxs.end()) {
-        ctx.set_gpr(2, 0x8002019Bu);
-        return;
-    }
-    for (MbxWaiter &waiter : mbx->second.waiters) {
-        psprecomp::AllegrexContext context = waiter.context;
-        context.set_gpr(2, 0x800201A7u);
-        enqueue_thread(waiter.uid, context);
-    }
-    g_mbxs.erase(mbx);
-    ctx.set_gpr(2, 0u);
-}
-
-void create_mutex(psprecomp::Runtime &runtime, psprecomp::AllegrexContext &ctx) {
-    const std::uint32_t name_pointer = ctx.gpr[4];
-    const std::int32_t initial = static_cast<std::int32_t>(ctx.gpr[6]);
-    if (initial < 0) {
-        ctx.set_gpr(2, 0x80020199u);
-        return;
-    }
-    std::string name = "mutex";
-    if (name_pointer != 0u && runtime.memory().contains(name_pointer, 1u)) {
-        name = runtime.memory().read_c_string(name_pointer, 128u);
-    }
-    const std::int32_t uid = g_next_mutex_uid++;
-    MutexRecord record{};
-    record.name = std::move(name);
-    // The Alfasystem MemoryMutex is created with initCount=1 and then
-    // locked/unlocked as if 1 were an available count rather than ownership.
-    // Treating it as pre-owned deadlocks the module dispatcher. Keep this
-    // profile default; PSPRECOMP_TOW2_OWNED_MUTEX=1 restores strict ownership.
-    const bool unowned_on_create =
-        !tow2::env_present("PSPRECOMP_TOW2_OWNED_MUTEX");
-    record.count = unowned_on_create ? 0 : initial;
-    record.owner = (!unowned_on_create && initial > 0)
-        ? g_scheduler.current_uid : -1;
-    g_mutexes.emplace(uid, std::move(record));
-    if (thread_diag()) {
-        std::cerr << "[tow2] create mutex uid=" << uid << " name=\""
-                  << g_mutexes[uid].name << "\" count=" << initial << "\n";
-    }
-    ctx.set_gpr(2, static_cast<std::uint32_t>(uid));
-}
-
-void lock_mutex(psprecomp::Runtime &runtime, psprecomp::AllegrexContext &ctx) {
-    const std::int32_t uid = static_cast<std::int32_t>(ctx.gpr[4]);
-    const std::int32_t count = static_cast<std::int32_t>(ctx.gpr[5]);
-    const auto mutex = g_mutexes.find(uid);
-    if (mutex == g_mutexes.end() || count <= 0) {
-        ctx.set_gpr(2, 0x80020198u);
-        return;
-    }
-    if (mutex->second.owner == -1 || mutex->second.owner == g_scheduler.current_uid) {
-        mutex->second.owner = g_scheduler.current_uid;
-        mutex->second.count += count;
-        ctx.set_gpr(2, 0u);
-        return;
-    }
-
-    auto current = g_scheduler.threads.find(g_scheduler.current_uid);
-    if (current == g_scheduler.threads.end()) {
-        ctx.set_gpr(2, 0x80020198u);
-        return;
-    }
-    current->second.state = ThreadState::Waiting;
-    psprecomp::AllegrexContext suspended = ctx;
-    suspended.set_gpr(2, 0u);
-    suspended.pc = ctx.gpr[31];
-    current->second.context = suspended;
-    mutex->second.waiters.push_back(
-        MutexWaiter{g_scheduler.current_uid, count, suspended});
-    if (!activate_next_thread(ctx, "lock-mutex")) {
-        runtime.stop("PSP scheduler deadlock waiting for mutex " + std::to_string(uid));
-    }
-}
-
-void unlock_mutex(psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
-    const std::int32_t uid = static_cast<std::int32_t>(ctx.gpr[4]);
-    const std::int32_t count = static_cast<std::int32_t>(ctx.gpr[5]);
-    const auto mutex = g_mutexes.find(uid);
-    if (mutex == g_mutexes.end() || count <= 0 ||
-        mutex->second.owner != g_scheduler.current_uid) {
-        ctx.set_gpr(2, 0x800201A3u); // NOT_MUTEX_OWNER
-        return;
-    }
-    mutex->second.count -= count;
-    if (mutex->second.count <= 0) {
-        mutex->second.count = 0;
-        mutex->second.owner = -1;
-        if (!mutex->second.waiters.empty()) {
-            MutexWaiter waiter = mutex->second.waiters.front();
-            mutex->second.waiters.erase(mutex->second.waiters.begin());
-            mutex->second.owner = waiter.uid;
-            mutex->second.count = waiter.count;
-            psprecomp::AllegrexContext context = waiter.context;
-            context.set_gpr(2, 0u);
-            enqueue_thread(waiter.uid, context);
-        }
-    }
-    ctx.set_gpr(2, 0u);
-}
-
-void delete_mutex(psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
-    const std::int32_t uid = static_cast<std::int32_t>(ctx.gpr[4]);
-    const auto mutex = g_mutexes.find(uid);
-    if (mutex == g_mutexes.end()) {
-        ctx.set_gpr(2, 0x80020198u);
-        return;
-    }
-    for (MutexWaiter &waiter : mutex->second.waiters) {
-        psprecomp::AllegrexContext context = waiter.context;
-        context.set_gpr(2, 0x800201A7u); // WAIT_DELETE
-        enqueue_thread(waiter.uid, context);
-    }
-    g_mutexes.erase(mutex);
-    ctx.set_gpr(2, 0u);
-}
-
-void create_callback(psprecomp::Runtime &runtime, psprecomp::AllegrexContext &ctx) {
-    const std::uint32_t name_pointer = ctx.gpr[4];
-    const std::uint32_t function = ctx.gpr[6];
-    const std::uint32_t argument = ctx.gpr[7];
-    // A null function is legal: the object exists but notification is a no-op.
-    std::string name = "callback";
-    if (name_pointer != 0u && runtime.memory().contains(name_pointer, 1u)) {
-        name = runtime.memory().read_c_string(name_pointer, 128u);
-    }
-    const std::int32_t uid = g_next_callback_uid++;
-    g_callbacks.emplace(uid, CallbackRecord{std::move(name), function, argument,
-                                            g_scheduler.current_uid});
-    if (thread_diag()) {
-        std::cerr << "[tow2] create callback uid=" << uid << " name=\""
-                  << g_callbacks[uid].name << "\" function="
-                  << psprecomp::hex32(function) << " arg="
-                  << psprecomp::hex32(argument) << "\n";
-    }
-    ctx.set_gpr(2, static_cast<std::uint32_t>(uid));
-}
-
-void delete_callback(psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
-    const std::int32_t uid = static_cast<std::int32_t>(ctx.gpr[4]);
-    ctx.set_gpr(2, g_callbacks.erase(uid) == 1u ? 0u : 0x80020198u);
-}
-
-void create_semaphore(psprecomp::Runtime &runtime, psprecomp::AllegrexContext &ctx) {
-    const std::uint32_t name_pointer = ctx.gpr[4];
-    const std::int32_t initial = static_cast<std::int32_t>(ctx.gpr[6]);
-    const std::int32_t maximum = static_cast<std::int32_t>(ctx.gpr[7]);
-    if (maximum <= 0 || initial < 0 || initial > maximum) {
-        ctx.set_gpr(2, 0x80020199u);
-        return;
-    }
-    std::string name = "sema";
-    if (name_pointer != 0u && runtime.memory().contains(name_pointer, 1u)) {
-        name = runtime.memory().read_c_string(name_pointer, 128u);
-    }
-    const std::int32_t uid = g_next_semaphore_uid++;
-    if (name == "SleepSema") g_sleep_semaphore_uid = uid;
-    g_semaphores.emplace(uid, SemaphoreRecord{std::move(name), initial, maximum, {}});
-    if (thread_diag()) {
-        std::cerr << "[tow2] create sema uid=" << uid << " name=\""
-                  << g_semaphores[uid].name << "\" value=" << initial
-                  << " max=" << maximum << "\n";
-    }
-    ctx.set_gpr(2, static_cast<std::uint32_t>(uid));
-}
-
-struct SemaEventRecord {
-    bool wait{};
-    std::int32_t sema{};
-    std::int32_t thread{};
-    std::int32_t count{};
-    std::int32_t value{};
-    std::size_t waiters{};
-    std::uint32_t ra{};
-};
-
-SemaEventRecord g_sema_events[256];
-std::size_t g_sema_event_count = 0u;
-
-void record_sema_event(bool wait, std::int32_t sema, std::int32_t count,
-                       std::uint32_t ra) {
-    if (!tow2::env_present("PSPRECOMP_TOW2_SEMA_DIAG")) return;
-    const auto found = g_semaphores.find(sema);
-    SemaEventRecord &event = g_sema_events[g_sema_event_count % 256u];
-    event.wait = wait;
-    event.sema = sema;
-    event.thread = g_scheduler.current_uid;
-    event.count = count;
-    event.value = found != g_semaphores.end() ? found->second.value : -1;
-    event.waiters = found != g_semaphores.end() ? found->second.waiters.size() : 0u;
-    event.ra = ra;
-    ++g_sema_event_count;
-}
-
-void wait_semaphore(psprecomp::Runtime &runtime, psprecomp::AllegrexContext &ctx) {
-    const std::int32_t uid = static_cast<std::int32_t>(ctx.gpr[4]);
-    const std::int32_t count = static_cast<std::int32_t>(ctx.gpr[5]);
-    record_sema_event(true, uid, count, ctx.gpr[31]);
-    const auto semaphore = g_semaphores.find(uid);
-    if (semaphore == g_semaphores.end() || count <= 0 || count > semaphore->second.maximum) {
-        ctx.set_gpr(2, 0x80020199u);
-        return;
-    }
-    if (semaphore->second.value >= count) {
-        semaphore->second.value -= count;
-        ctx.set_gpr(2, 0u);
-        return;
-    }
-
-    const std::uint32_t timeout_pointer = ctx.gpr[6];
-    if (timeout_pointer != 0u && runtime.memory().contains(timeout_pointer, 4u) &&
-        runtime.memory().load32(timeout_pointer) == 0u) {
-        ctx.set_gpr(2, 0x800201A8u); // SEMA_ZERO for a zero timeout
-        return;
-    }
-
-    auto current = g_scheduler.threads.find(g_scheduler.current_uid);
-    if (current == g_scheduler.threads.end()) {
-        ctx.set_gpr(2, 0x80020198u);
-        return;
-    }
-    current->second.state = ThreadState::Waiting;
-    psprecomp::AllegrexContext suspended = ctx;
-    suspended.set_gpr(2, 0u);
-    suspended.pc = ctx.gpr[31];
-    current->second.context = suspended;
-    semaphore->second.waiters.push_back(
-        SemaphoreWaiter{g_scheduler.current_uid, count, suspended});
-
-    if (!activate_next_thread(ctx, "wait-sema")) {
-        runtime.stop("PSP scheduler deadlock waiting for semaphore " + std::to_string(uid));
-    }
-}
-
-void signal_semaphore(psprecomp::Runtime &runtime, psprecomp::AllegrexContext &ctx) {
-    (void)runtime;
-    const std::int32_t uid = static_cast<std::int32_t>(ctx.gpr[4]);
-    const std::int32_t count = static_cast<std::int32_t>(ctx.gpr[5]);
-    record_sema_event(false, uid, count, ctx.gpr[31]);
-    const auto semaphore = g_semaphores.find(uid);
-    if (semaphore == g_semaphores.end() || count <= 0) {
-        ctx.set_gpr(2, 0x80020199u);
-        return;
-    }
-    semaphore->second.value = std::min(semaphore->second.maximum,
-                                       semaphore->second.value + count);
-
-    // Diagnostic ordering: when the title mount thread ticks the sleep
-    // semaphore, keep user_main asleep so the mount and its asset dispatch
-    // complete first. The vblank model still wakes the highest-priority
-    // sleeper, which is the mount thread.
-    if (tow2::env_present("PSPRECOMP_TOW2_HOLD_MAIN_SEMA") &&
-        g_title_screen.mount_thread_uid() >= 0 &&
-        uid == g_sleep_semaphore_uid &&
-        g_scheduler.current_uid == g_title_screen.mount_thread_uid()) {
-        static bool logged = false;
-        if (!logged) {
-            logged = true;
-            std::cerr << "[tow2-sched] hold user_main: mount thread signals "
-                         "sleep semaphore\n";
-        }
-        ctx.set_gpr(2, 0u);
-        return;
-    }
-
-    auto waiter = semaphore->second.waiters.begin();
-    while (waiter != semaphore->second.waiters.end()) {
-        // PSP semaphores wake the highest-priority waiter that fits.
-        std::size_t best = semaphore->second.waiters.size();
-        int best_priority = std::numeric_limits<int>::max();
-        const bool hold_main = g_title_screen.mount_thread_uid() >= 0 &&
-            tow2::env_present("PSPRECOMP_TOW2_HOLD_MAIN_SEMA");
-        for (std::size_t i = 0; i < semaphore->second.waiters.size(); ++i) {
-            const SemaphoreWaiter &candidate = semaphore->second.waiters[i];
-            if (semaphore->second.value < candidate.count) continue;
-            const auto thread = g_scheduler.threads.find(candidate.uid);
-            if (hold_main && thread != g_scheduler.threads.end() &&
-                thread->second.name == "user_main") {
-                continue;
-            }
-            const int priority = thread == g_scheduler.threads.end()
-                ? std::numeric_limits<int>::max()
-                : static_cast<int>(thread->second.priority);
-            if (priority < best_priority) {
-                best_priority = priority;
-                best = i;
-            }
-        }
-        if (best == semaphore->second.waiters.size()) break;
-        SemaphoreWaiter selected = semaphore->second.waiters[best];
-        semaphore->second.value -= selected.count;
-        psprecomp::AllegrexContext context = selected.context;
-        context.set_gpr(2, 0u);
-        enqueue_thread(selected.uid, context);
-        semaphore->second.waiters.erase(
-            semaphore->second.waiters.begin() +
-            static_cast<std::ptrdiff_t>(best));
-        waiter = semaphore->second.waiters.begin();
-    }
-    ctx.set_gpr(2, 0u);
-}
-
-void poll_semaphore(psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
-    const std::int32_t uid = static_cast<std::int32_t>(ctx.gpr[4]);
-    const std::int32_t count = static_cast<std::int32_t>(ctx.gpr[5]);
-    const auto semaphore = g_semaphores.find(uid);
-    if (semaphore == g_semaphores.end() || count <= 0) {
-        ctx.set_gpr(2, 0x80020199u);
-        return;
-    }
-    if (semaphore->second.value < count) {
-        ctx.set_gpr(2, 0x800201A8u);
-        return;
-    }
-    semaphore->second.value -= count;
-    ctx.set_gpr(2, 0u);
-}
-
-void delete_semaphore(psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
-    const std::int32_t uid = static_cast<std::int32_t>(ctx.gpr[4]);
-    const auto semaphore = g_semaphores.find(uid);
-    if (semaphore == g_semaphores.end()) {
-        ctx.set_gpr(2, 0x80020199u);
-        return;
-    }
-    for (SemaphoreWaiter &waiter : semaphore->second.waiters) {
-        psprecomp::AllegrexContext context = waiter.context;
-        context.set_gpr(2, 0x800201A7u); // WAIT_DELETE
-        enqueue_thread(waiter.uid, context);
-    }
-    g_semaphores.erase(semaphore);
-    ctx.set_gpr(2, 0u);
-}
-
-std::uint64_t timeslice_interval() {
-    const char *text = tow2::env_value("PSPRECOMP_TOW2_TIMESLICE");
-    if (text == nullptr || *text == '\0') return 20000u;
-    char *end = nullptr;
-    const unsigned long long value = std::strtoull(text, &end, 0);
-    return end != text && *end == '\0' ? value : 20000u;
-}
-
-void initialize_scheduler(psprecomp::Runtime &runtime) {
-    g_scheduler = Scheduler{};
-    g_scheduler.next_stack_top = kUserRamTop - kModuleStackSize;
-    g_sleep_semaphore_uid = -1;
-    g_title_screen.set_mount_thread_uid(-1);
-    g_next_vblank_us = 16683u;
-
-    ThreadRecord module{};
-    module.name = "module_start";
-    module.priority = 32u;
-    module.stack_size = kModuleStackSize;
-    module.stack_top = kUserRamTop;
-    module.stack_bottom = kUserRamTop - kModuleStackSize;
-    module.kernel_context = kUserRamTop - 0x100u;
-    module.state = ThreadState::Running;
-    module.context = runtime.cpu();
-    g_scheduler.threads.emplace(0, std::move(module));
-    g_scheduler.current_uid = 0;
-
-    psprecomp::set_runtime_thread_identity(0, "module_start");
-    runtime.register_function(kThreadReturnPc, &thread_return_trampoline,
-                              "tow2_thread_return");
-}
-
-const char *thread_state_name(ThreadState state) {
-    switch (state) {
-    case ThreadState::Created: return "created";
-    case ThreadState::Ready: return "ready";
-    case ThreadState::Running: return "running";
-    case ThreadState::Delayed: return "delayed";
-    case ThreadState::Waiting: return "waiting";
-    case ThreadState::Sleeping: return "sleeping";
-    case ThreadState::Completed: return "completed";
-    }
-    return "?";
-}
-
 } // namespace
 
 void report_threads() {
     const psprecomp::GuestMemory *movie_memory = g_intro_movie.memory();
-    std::cerr << "[tow2] thread states:\n";    for (const auto &[uid, thread] : g_scheduler.threads) {
+    std::cerr << "[tow2] thread states:\n";
+    for (const auto &[uid, thread] : g_scheduler.threads()) {
         std::cerr << "  uid=" << uid << " name=\"" << thread.name
-                  << "\" state=" << thread_state_name(thread.state)
+                  << "\" state=" << Scheduler::thread_state_name(thread.state)
                   << " priority=" << thread.priority
                   << " pc=" << psprecomp::hex32(thread.context.pc)
                   << " sp=" << psprecomp::hex32(thread.context.gpr[29]) << "\n";
     }
     std::cerr << "[tow2] ready:";
-    for (const ReadyEntry &entry : g_scheduler.ready) {
+    for (const Scheduler::ReadyEntry &entry : g_scheduler.ready()) {
         std::cerr << " " << entry.uid;
     }
     std::cerr << "\n";
@@ -4233,33 +2810,6 @@ void report_threads() {
                       << psprecomp::hex32(movie_memory->load32(queue + 0x28u));
         }
         std::cerr << "\n";
-    }
-    std::cerr << "[tow2] callbacks:";
-    if (g_callbacks.empty()) {
-        std::cerr << " none";
-    }
-    for (const auto &[uid, callback] : g_callbacks) {
-        std::cerr << " uid=" << uid << " name=\"" << callback.name
-                  << "\" function=" << psprecomp::hex32(callback.function)
-                  << " arg=" << psprecomp::hex32(callback.argument);
-    }
-    std::cerr << "\n";
-    if (g_sema_event_count != 0u) {
-        const std::size_t shown =
-            std::min<std::size_t>(g_sema_event_count, 48u);
-        std::cerr << "[tow2] sema trace (last " << shown << " of "
-                  << g_sema_event_count << "):\n";
-        for (std::size_t i = 0u; i < shown; ++i) {
-            const std::size_t index =
-                (g_sema_event_count - shown + i) % 256u;
-            const SemaEventRecord &event = g_sema_events[index];
-            std::cerr << "  " << (event.wait ? "wait  " : "signal")
-                      << " sema=" << event.sema << " by=" << event.thread
-                      << " count=" << event.count
-                      << " value=" << event.value
-                      << " waiters=" << event.waiters
-                      << " ra=" << psprecomp::hex32(event.ra) << "\n";
-        }
     }
     if (movie_memory != nullptr &&
         tow2::env_present("PSPRECOMP_TOW2_VFS_DUMP")) {
@@ -4398,30 +2948,7 @@ void report_threads() {
             }
         }
     }
-    std::cerr << "[tow2] semaphores:\n";
-    for (const auto &[uid, semaphore] : g_semaphores) {
-        std::cerr << "  uid=" << uid << " name=\"" << semaphore.name
-                  << "\" value=" << semaphore.value
-                  << " waiters=" << semaphore.waiters.size() << "\n";
-    }
-    std::cerr << "[tow2] mutexes:\n";
-    for (const auto &[uid, mutex] : g_mutexes) {
-        std::cerr << "  uid=" << uid << " name=\"" << mutex.name
-                  << "\" owner=" << mutex.owner << " count=" << mutex.count
-                  << " waiters=" << mutex.waiters.size() << "\n";
-    }
-    std::cerr << "[tow2] mailboxes:\n";
-    for (const auto &[uid, mbx] : g_mbxs) {
-        std::cerr << "  uid=" << uid << " name=\"" << mbx.name
-                  << "\" messages=" << mbx.messages.size()
-                  << " waiters=" << mbx.waiters.size() << "\n";
-    }
-    std::cerr << "[tow2] event flags:\n";
-    for (const auto &[uid, flag] : g_event_flags) {
-        std::cerr << "  uid=" << uid << " name=\"" << flag.name
-                  << "\" pattern=" << psprecomp::hex32(flag.pattern)
-                  << " waiters=" << flag.waiters.size() << "\n";
-    }
+    g_kernel.report_state();
     g_intro_movie.report_state();
 }
 
@@ -4543,7 +3070,7 @@ void mem_diff_present(psprecomp::Runtime &runtime) {
     if (!enabled || done) return;
 
     if (snapshot.empty()) {
-        if (g_scheduler.now_us < start_us) return;
+        if (g_scheduler.now_us() < start_us) return;
         if (!runtime.memory().contains(address, length)) {
             std::cerr << "[tow2-memdiff] range " << psprecomp::hex32(address)
                       << "+" << length << " not mapped\n";
@@ -4553,14 +3080,14 @@ void mem_diff_present(psprecomp::Runtime &runtime) {
         snapshot.resize(length);
         runtime.memory().copy_out(
             address, std::span<std::uint8_t>(snapshot.data(), snapshot.size()));
-        std::cerr << "[tow2-memdiff] snapshot t_us=" << g_scheduler.now_us
+        std::cerr << "[tow2-memdiff] snapshot t_us=" << g_scheduler.now_us()
                   << " frame=" << g_present_count
                   << " addr=" << psprecomp::hex32(address)
                   << " len=" << length
-                  << " pad=" << psprecomp::hex32(g_pad_input.injected_pad_mask(g_scheduler.now_us)) << "\n";
+                  << " pad=" << psprecomp::hex32(g_pad_input.injected_pad_mask(g_scheduler.now_us())) << "\n";
         return;
     }
-    if (g_scheduler.now_us < end_us) return;
+    if (g_scheduler.now_us() < end_us) return;
     done = true;
     std::uint32_t changes = 0u;
     std::uint32_t logged = 0u;
@@ -4578,11 +3105,11 @@ void mem_diff_present(psprecomp::Runtime &runtime) {
             ++logged;
         }
     }
-    std::cerr << "[tow2-memdiff] diff t_us=" << g_scheduler.now_us
+    std::cerr << "[tow2-memdiff] diff t_us=" << g_scheduler.now_us()
               << " frame=" << g_present_count
               << " changed_words=" << changes
               << " logged=" << logged
-              << " pad=" << psprecomp::hex32(g_pad_input.injected_pad_mask(g_scheduler.now_us)) << "\n";
+              << " pad=" << psprecomp::hex32(g_pad_input.injected_pad_mask(g_scheduler.now_us())) << "\n";
 }
 
 // Probe a guest global that holds the input-state pointer and log its cached
@@ -4623,7 +3150,7 @@ void input_state_present(psprecomp::Runtime &runtime) {
     const std::uint32_t mask = runtime.memory().load32(pointer + 0x20u);
     if (mask != last_mask || pointer != last_ptr) {
         std::cerr << "[tow2-input] frame=" << g_present_count
-                  << " t_us=" << g_scheduler.now_us
+                  << " t_us=" << g_scheduler.now_us()
                   << " ptr=" << psprecomp::hex32(pointer)
                   << " mask=" << psprecomp::hex32(mask) << "\n";
         last_mask = mask;
@@ -4661,7 +3188,7 @@ void watch32_present(psprecomp::Runtime &runtime) {
         const std::uint32_t value = runtime.memory().load32(address);
         if (value == last[index]) continue;
         std::cerr << "[tow2-watch32] frame=" << g_present_count
-                  << " t_us=" << g_scheduler.now_us
+                  << " t_us=" << g_scheduler.now_us()
                   << " " << psprecomp::hex32(address)
                   << " " << psprecomp::hex32(last[index])
                   << " -> " << psprecomp::hex32(value) << "\n";
@@ -4698,7 +3225,7 @@ void scan_word_present(psprecomp::Runtime &runtime) {
             at_us = std::strtoull(at_text, nullptr, 0);
         done = targets.empty();
     }
-    if (done || g_scheduler.now_us < at_us) return;
+    if (done || g_scheduler.now_us() < at_us) return;
     done = true;
     std::uint32_t hits = 0u;
     for (std::uint32_t address = 0x08800000u; address + 4u < 0x0A000000u;
@@ -4715,11 +3242,11 @@ void scan_word_present(psprecomp::Runtime &runtime) {
         if (!match) continue;
         std::cerr << "[tow2-word] " << psprecomp::hex32(value) << " at "
                   << psprecomp::hex32(address) << " t_us="
-                  << g_scheduler.now_us << "\n";
+                  << g_scheduler.now_us() << "\n";
         ++hits;
     }
     std::cerr << "[tow2-word] scan done hits=" << hits
-              << " t_us=" << g_scheduler.now_us << "\n";
+              << " t_us=" << g_scheduler.now_us() << "\n";
 }
 
 // One-shot hex dump of guest regions at a guest time. Semicolon-separated
@@ -4765,7 +3292,7 @@ void dump_at_present(psprecomp::Runtime &runtime) {
     bool pending = false;
     for (DumpSpec &spec : specs) {
         if (spec.done) continue;
-        if (g_scheduler.now_us < spec.at_us) { pending = true; continue; }
+        if (g_scheduler.now_us() < spec.at_us) { pending = true; continue; }
         spec.done = true;
         const std::uint32_t address = spec.address;
         const std::uint32_t length = spec.length;
@@ -4775,7 +3302,7 @@ void dump_at_present(psprecomp::Runtime &runtime) {
             continue;
         }
         std::cerr << "[tow2-dump] " << psprecomp::hex32(address) << "+" << length
-                  << " t_us=" << g_scheduler.now_us << "\n";
+                  << " t_us=" << g_scheduler.now_us() << "\n";
         for (std::uint32_t offset = 0u; offset < length; offset += 16u) {
             std::cerr << "[tow2-dump] " << psprecomp::hex32(address + offset) << ":";
             for (std::uint32_t word = 0u; word < 16u && offset + word < length;
@@ -4799,11 +3326,11 @@ void charmake_wait_pump(psprecomp::Runtime &runtime,
     const std::uint32_t ra = ctx.gpr[31];
     // This pump is the game's per-frame sleep, so a time-gated log floods the
     // console for hours of emulated time. Keep the first few and then sample.
-    if (seen++ < 5u || (g_scheduler.now_us >= 10000000u && seen % 2000000u == 0u)) {
+    if (seen++ < 5u || (g_scheduler.now_us() >= 10000000u && seen % 2000000u == 0u)) {
         std::cerr << "[tow2-wait] pump ra=" << psprecomp::hex32(ra)
                   << " a0=" << psprecomp::hex32(ctx.gpr[4])
-                  << " uid=" << g_scheduler.current_uid
-                  << " t_us=" << g_scheduler.now_us << "\n";
+                  << " uid=" << g_scheduler.current_uid()
+                  << " t_us=" << g_scheduler.now_us() << "\n";
     }
     auto view = runtime.memory().aot_fast_view();
     recomp_unit_0310_entry(runtime, ctx, 42u, view);
@@ -4825,7 +3352,7 @@ void charmake_wait_pump(psprecomp::Runtime &runtime,
                           << psprecomp::hex32(object)
                           << " word=" << psprecomp::hex32(word)
                           << " -> " << psprecomp::hex32(word & ~1u)
-                          << " t_us=" << g_scheduler.now_us << "\n";
+                          << " t_us=" << g_scheduler.now_us() << "\n";
             }
         }
     }
@@ -4860,7 +3387,7 @@ void charmake_wait_pump(psprecomp::Runtime &runtime,
                       << " +6394=" << psprecomp::hex32(cursor)
                       << " gpr19=" << psprecomp::hex32(ctx.gpr[19])
                       << " gpr20=" << psprecomp::hex32(ctx.gpr[20])
-                      << " t_us=" << g_scheduler.now_us << "\n";
+                      << " t_us=" << g_scheduler.now_us() << "\n";
             last_buttons = buttons;
         }
     }
@@ -4879,7 +3406,7 @@ void charmake_wait_pump(psprecomp::Runtime &runtime,
             std::cerr << "[tow2-ui] mgr=" << psprecomp::hex32(manager)
                       << " +1C=" << psprecomp::hex32(state)
                       << " pad=" << psprecomp::hex32(pad)
-                      << " t_us=" << g_scheduler.now_us << "\n";
+                      << " t_us=" << g_scheduler.now_us() << "\n";
             last_state = state;
         }
     }
@@ -4891,10 +3418,10 @@ void charmake_wait_state(psprecomp::Runtime &runtime,
     recomp_unit_0309_entry(runtime, ctx, 400u, view);
     static std::uint64_t seen = 0u;
     const std::uint32_t ra = ctx.gpr[31];
-    if (seen++ < 5u || g_scheduler.now_us >= 10000000u) {
+    if (seen++ < 5u || g_scheduler.now_us() >= 10000000u) {
         std::cerr << "[tow2-wait] state ra=" << psprecomp::hex32(ra)
                   << " v0=" << psprecomp::hex32(ctx.gpr[2])
-                  << " t_us=" << g_scheduler.now_us << "\n";
+                  << " t_us=" << g_scheduler.now_us() << "\n";
     }
 }
 
@@ -4903,11 +3430,11 @@ void charmake_sound_trace(psprecomp::Runtime &runtime,
     std::cerr << "[tow2-wait] sound ra=" << psprecomp::hex32(ctx.gpr[31])
               << " a0=" << psprecomp::hex32(ctx.gpr[4])
               << " a1=" << psprecomp::hex32(ctx.gpr[5])
-              << " t_us=" << g_scheduler.now_us << "\n";
+              << " t_us=" << g_scheduler.now_us() << "\n";
     auto view = runtime.memory().aot_fast_view();
     recomp_unit_0291_entry(runtime, ctx, 158u, view);
     std::cerr << "[tow2-wait] sound-ret v0=" << psprecomp::hex32(ctx.gpr[2])
-              << " t_us=" << g_scheduler.now_us << "\n";
+              << " t_us=" << g_scheduler.now_us() << "\n";
 }
 
 void charmake_open_trace(psprecomp::Runtime &runtime,
@@ -4916,11 +3443,11 @@ void charmake_open_trace(psprecomp::Runtime &runtime,
               << " a0=" << psprecomp::hex32(ctx.gpr[4])
               << " a1=" << psprecomp::hex32(ctx.gpr[5])
               << " a2=" << psprecomp::hex32(ctx.gpr[6])
-              << " t_us=" << g_scheduler.now_us << "\n";
+              << " t_us=" << g_scheduler.now_us() << "\n";
     auto view = runtime.memory().aot_fast_view();
     recomp_unit_0298_entry(runtime, ctx, 455u, view);
     std::cerr << "[tow2-wait] open-ret v0=" << psprecomp::hex32(ctx.gpr[2])
-              << " t_us=" << g_scheduler.now_us << "\n";
+              << " t_us=" << g_scheduler.now_us() << "\n";
 }
 
 // Capture the charmake confirm's 25520-byte character allocation.
@@ -4952,8 +3479,8 @@ void sndp_stub_trace(psprecomp::Runtime &runtime, psprecomp::AllegrexContext &ct
                   << " a0=" << psprecomp::hex32(handle)
                   << " [a0]=" << psprecomp::hex32(at_handle)
                   << " a1=" << psprecomp::hex32(value)
-                  << " uid=" << g_scheduler.current_uid
-                  << " t_us=" << g_scheduler.now_us << "\n";
+                  << " uid=" << g_scheduler.current_uid()
+                  << " t_us=" << g_scheduler.now_us() << "\n";
     }
     ctx.set_gpr(2, 0u);
 }
@@ -4961,7 +3488,7 @@ void sndp_stub_trace(psprecomp::Runtime &runtime, psprecomp::AllegrexContext &ct
 void register_overrides(psprecomp::Runtime &runtime) {
     // Scripted pad/analog input and the opt-in menu button-state trace.
     g_pad_input.register_overrides(runtime,
-                                            [] { return g_scheduler.now_us; });
+                                            [] { return g_scheduler.now_us(); });
     if (tow2::env_present("PSPRECOMP_TOW2_FIELD_CONTROL")) {
         runtime.register_function(0x08A76974u, &character_alloc_trace,
                                   "tow2_character_alloc_trace");
@@ -4994,82 +3521,6 @@ void register_overrides(psprecomp::Runtime &runtime) {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Title-screen bridge helpers (scheduler side)
-// ---------------------------------------------------------------------------
-
-// Create a guest thread from the scheduler's perspective. The title feature
-// passes only the four create-thread fields; name = null, args = none.
-std::int32_t create_guest_thread(psprecomp::Runtime &runtime,
-                                 std::uint32_t entry,
-                                 std::uint32_t priority,
-                                 std::uint32_t stack_size) {
-    psprecomp::AllegrexContext context{};
-    context.gpr[4] = 0u; // thread name pointer
-    context.gpr[5] = entry;
-    context.gpr[6] = priority;
-    context.gpr[7] = stack_size;
-    context.gpr[8] = 0u; // attributes
-    create_thread(runtime, context);
-    return static_cast<std::int32_t>(context.gpr[2]);
-}
-
-// Start a created thread with no argument block.
-void start_guest_thread(psprecomp::Runtime &runtime, std::int32_t uid) {
-    psprecomp::AllegrexContext context{};
-    context.gpr[4] = static_cast<std::uint32_t>(uid);
-    context.gpr[5] = 0u; // arg size
-    context.gpr[6] = 0u; // arg pointer
-    start_thread(runtime, context);
-}
-
-// Park user_main while the title mount thread completes its work. The
-// title mount thread has priority 17 and must run before user_main (63)
-// resumes through the sleep semaphore.
-void hold_user_main_for_title_mount(psprecomp::Runtime &runtime) {
-    (void)runtime;
-    for (auto &[thread_uid, thread] : g_scheduler.threads) {
-        if (thread.name != "user_main") continue;
-        thread.state = ThreadState::Delayed;
-        thread.delay_until_us = std::numeric_limits<std::uint64_t>::max();
-        thread.delay_sequence = g_scheduler.next_sequence++;
-        g_scheduler.ready.erase(
-            std::remove_if(
-                g_scheduler.ready.begin(), g_scheduler.ready.end(),
-                [thread_uid = thread_uid](const ReadyEntry &entry) {
-                    return entry.uid == thread_uid;
-                }),
-            g_scheduler.ready.end());
-        std::cerr << "[tow2-sched] held user_main uid="
-                  << thread_uid << " until mount completes\n";
-    }
-}
-
-// Allocate and zero a 0x40-byte GE context scratch block from the partition
-// arena and publish it at 0x08D03100. Only runs when the descriptor area at
-// 0x08D030D0 is mapped.
-void seed_title_ge_context(psprecomp::Runtime &runtime) {
-    if (!runtime.memory().contains(0x08D030D0u, 0x34u)) return;
-    const std::uint32_t scratch =
-        (g_partitions.next_address + 0xFFu) & ~0xFFu;
-    if (scratch + 0x40u > g_scheduler.next_stack_top ||
-        !runtime.memory().contains(scratch, 0x40u)) {
-        return;
-    }
-    for (std::uint32_t off = 0; off < 0x40u; off += 4u) {
-        runtime.memory().store32(scratch + off, 0u);
-    }
-    g_partitions.next_address = scratch + 0x40u;
-    runtime.memory().store32(0x08D03100u, scratch);
-    std::cerr << "[tow2-title] seeded GE context="
-              << psprecomp::hex32(scratch) << "\n";
-}
-
-// Arm the one-shot container-drive diagnostic polled by scene_caller_hook.
-void arm_container_drive_probe() {
-    g_drive_container_countdown = 20000;
-}
-
 void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
     if (tow2::env_present("PSPRECOMP_TOW2_SCENE_WATCH") ||
         tow2::env_present("PSPRECOMP_TOW2_SCENE_TRACE") ||
@@ -5091,21 +3542,14 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
         psprecomp::set_runtime_pre_chained_call_hook(&chained_call_pre_hook);
     // Title screen: reserved thread entries, GE draw stub and the
     // movie-ended handoff live in features/tow2_title_screen.cpp.
-    features::title_screen::TitleScreenFeature::KernelBridge title_bridge;
-    title_bridge.create_thread = &create_guest_thread;
-    title_bridge.start_thread = &start_guest_thread;
-    title_bridge.hold_user_main = &hold_user_main_for_title_mount;
-    title_bridge.seed_ge_context = &seed_title_ge_context;
-    title_bridge.arm_container_drive_probe = &arm_container_drive_probe;
-    g_title_screen.register_hle(runtime, title_bridge);
+    g_title_screen.register_hle(runtime);
     if (tow2::env_present("PSPRECOMP_TOW2_EXIT_DIAG")) {
         std::atexit([] {
-            std::cerr << "[tow2-exit] t_us=" << g_scheduler.now_us
+            std::cerr << "[tow2-exit] t_us=" << g_scheduler.now_us()
                       << " presents=" << g_present_count << "\n";
         });
     }
-    g_partitions = PartitionTable{};
-    g_partitions.next_address = (user_arena_start + 0xFFu) & ~0xFFu;
+    g_partitions.reset(user_arena_start);
     g_module_end = user_arena_start;
     if (tow2::env_present("PSPRECOMP_TOW2_SCAN_POINTERS")) {
         const std::array<std::uint32_t, 10> targets{
@@ -5174,7 +3618,9 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
     }
     load_libfile_module(runtime,
         runtime.game_root() / "PSP_GAME/USRDIR/module/libfile.prx");
-    initialize_scheduler(runtime);
+    g_title_screen.set_mount_thread_uid(-1);
+    g_scheduler.initialize(runtime);
+    g_kernel.reset();
 
     runtime.register_hle("SysMemUserForUser", 0x7591C7DBu, // sceKernelSetCompiledSdkVersion
         [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) { ctx.set_gpr(2, 0u); });
@@ -5206,12 +3652,12 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
         });
     runtime.register_hle("UtilsForUser", 0x91E4F6A7u, // sceKernelLibcClock
         [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
-            ctx.set_gpr(2, static_cast<std::uint32_t>(g_scheduler.now_us));
+            ctx.set_gpr(2, static_cast<std::uint32_t>(g_scheduler.now_us()));
         });
     runtime.register_hle("UtilsForUser", 0x27CC57F0u, // sceKernelLibcTime
         [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
             const std::uint32_t seconds =
-                static_cast<std::uint32_t>(g_scheduler.now_us / 1000000u);
+                static_cast<std::uint32_t>(g_scheduler.now_us() / 1000000u);
             if (ctx.gpr[4] != 0u && rt.memory().contains(ctx.gpr[4], 4u))
                 rt.memory().store32(ctx.gpr[4], seconds);
             ctx.set_gpr(2, seconds);
@@ -5219,9 +3665,9 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
     runtime.register_hle("UtilsForUser", 0x71EC4271u, // sceKernelLibcGettimeofday
         [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
             const std::uint32_t seconds =
-                static_cast<std::uint32_t>(g_scheduler.now_us / 1000000u);
+                static_cast<std::uint32_t>(g_scheduler.now_us() / 1000000u);
             const std::uint32_t microseconds =
-                static_cast<std::uint32_t>(g_scheduler.now_us % 1000000u);
+                static_cast<std::uint32_t>(g_scheduler.now_us() % 1000000u);
             if (ctx.gpr[4] != 0u && rt.memory().contains(ctx.gpr[4], 8u)) {
                 rt.memory().store32(ctx.gpr[4], seconds);
                 rt.memory().store32(ctx.gpr[4] + 4u, microseconds);
@@ -5296,50 +3742,40 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
         [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
             const std::uint32_t name_pointer = ctx.gpr[5];
             const std::uint32_t size = ctx.gpr[7];
-            constexpr std::uint32_t alignment = 0x100u;
-            const std::uint32_t aligned_size = (size + alignment - 1u) & ~(alignment - 1u);
-            const std::uint32_t address =
-                (g_partitions.next_address + alignment - 1u) & ~(alignment - 1u);
-            if (aligned_size == 0u ||
-                !rt.memory().contains(address, aligned_size) ||
-                address + aligned_size > g_scheduler.next_stack_top) {
-                ctx.set_gpr(2, 0x80020190u); // NO_MEMORY
-                return;
-            }
             std::string name = "partition";
             if (name_pointer != 0u && rt.memory().contains(name_pointer, 1u)) {
                 name = rt.memory().read_c_string(name_pointer, 128u);
             }
-            rt.memory().zero(address, aligned_size);
-            const std::int32_t uid = g_partitions.next_uid++;
-            g_partitions.blocks.emplace(uid, PartitionBlock{name, address, aligned_size});
-            g_partitions.next_address = address + aligned_size;
+            const MemoryPartitions::Allocation alloc = g_partitions.allocate(
+                rt, size, g_scheduler.next_stack_top(), name);
+            if (alloc.error != 0u) {
+                ctx.set_gpr(2, alloc.error); // NO_MEMORY
+                return;
+            }
             if (thread_diag() || partition_diag()) {
-                std::cerr << "[tow2] partition alloc uid=" << uid << " name=\"" << name
-                          << "\" addr=" << psprecomp::hex32(address)
-                          << " size=" << psprecomp::hex32(aligned_size)
-                          << " next=" << psprecomp::hex32(g_partitions.next_address)
-                          << " stack_top=" << psprecomp::hex32(g_scheduler.next_stack_top)
+                std::cerr << "[tow2] partition alloc uid=" << alloc.uid << " name=\"" << name
+                          << "\" addr=" << psprecomp::hex32(alloc.address)
+                          << " size=" << psprecomp::hex32(alloc.size)
+                          << " next=" << psprecomp::hex32(g_partitions.next_address())
+                          << " stack_top=" << psprecomp::hex32(g_scheduler.next_stack_top())
                           << "\n";
             }
-            ctx.set_gpr(2, static_cast<std::uint32_t>(uid));
+            ctx.set_gpr(2, static_cast<std::uint32_t>(alloc.uid));
         });
     runtime.register_hle("SysMemUserForUser", 0x9D9A5BA1u, // sceKernelGetBlockHeadAddr
         [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
             const auto uid = static_cast<std::int32_t>(ctx.gpr[4]);
-            const auto block = g_partitions.blocks.find(uid);
-            ctx.set_gpr(2, block == g_partitions.blocks.end() ? 0u : block->second.address);
+            const MemoryPartitions::Block *block = g_partitions.find(uid);
+            ctx.set_gpr(2, block != nullptr ? block->address : 0u);
         });
     runtime.register_hle("SysMemUserForUser", 0xB6D61D02u, // sceKernelFreePartitionMemory
         [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
             const auto uid = static_cast<std::int32_t>(ctx.gpr[4]);
-            ctx.set_gpr(2, g_partitions.blocks.erase(uid) == 1u ? 0u : 0x800200CBu);
+            ctx.set_gpr(2, g_partitions.free_block(uid) ? 0u : 0x800200CBu);
         });
     runtime.register_hle("SysMemUserForUser", 0xA291F107u, // sceKernelMaxFreeMemSize
         [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
-            const std::uint32_t low = (g_partitions.next_address + 0xFFu) & ~0xFFu;
-            const std::uint32_t high = g_scheduler.next_stack_top & ~0xFFu;
-            ctx.set_gpr(2, high > low ? high - low : 0u);
+            ctx.set_gpr(2, g_partitions.max_free_size(g_scheduler.next_stack_top()));
         });
 
     // Raw block allocator: Alloc returns a UID; GetMemoryBlockAddr writes the
@@ -5349,54 +3785,46 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
             const std::uint32_t name_pointer = ctx.gpr[4];
             const std::uint32_t size = ctx.gpr[6];
             const std::uint32_t params = ctx.gpr[7];
-            constexpr std::uint32_t alignment = 0x100u;
             if (params != 0u && rt.memory().contains(params, 4u) &&
                 rt.memory().load32(params) != 4u) {
                 ctx.set_gpr(2, 0x800200D3u);
-                return;
-            }
-            const std::uint32_t aligned_size = (size + alignment - 1u) & ~(alignment - 1u);
-            const std::uint32_t address =
-                (g_partitions.next_address + alignment - 1u) & ~(alignment - 1u);
-            if (aligned_size == 0u ||
-                !rt.memory().contains(address, aligned_size) ||
-                address + aligned_size > g_scheduler.next_stack_top) {
-                ctx.set_gpr(2, 0x80020190u); // NO_MEMORY
                 return;
             }
             std::string name = "memblock";
             if (name_pointer != 0u && rt.memory().contains(name_pointer, 1u)) {
                 name = rt.memory().read_c_string(name_pointer, 128u);
             }
-            rt.memory().zero(address, aligned_size);
-            const std::int32_t uid = g_partitions.next_uid++;
-            g_partitions.blocks.emplace(uid, PartitionBlock{name, address, aligned_size});
-            g_partitions.next_address = address + aligned_size;
-            if (thread_diag() || partition_diag()) {
-                std::cerr << "[tow2] memblock alloc uid=" << uid << " name=\"" << name
-                          << "\" addr=" << psprecomp::hex32(address)
-                          << " size=" << psprecomp::hex32(aligned_size) << "\n";
+            const MemoryPartitions::Allocation alloc = g_partitions.allocate(
+                rt, size, g_scheduler.next_stack_top(), name);
+            if (alloc.error != 0u) {
+                ctx.set_gpr(2, alloc.error); // NO_MEMORY
+                return;
             }
-            ctx.set_gpr(2, static_cast<std::uint32_t>(uid));
+            if (thread_diag() || partition_diag()) {
+                std::cerr << "[tow2] memblock alloc uid=" << alloc.uid << " name=\"" << name
+                          << "\" addr=" << psprecomp::hex32(alloc.address)
+                          << " size=" << psprecomp::hex32(alloc.size) << "\n";
+            }
+            ctx.set_gpr(2, static_cast<std::uint32_t>(alloc.uid));
         });
     runtime.register_hle("SysMemUserForUser", 0xDB83A952u, // sceKernelGetMemoryBlockAddr
         [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
             const auto uid = static_cast<std::int32_t>(ctx.gpr[4]);
             const std::uint32_t out_pointer = ctx.gpr[5];
-            const auto block = g_partitions.blocks.find(uid);
-            if (block == g_partitions.blocks.end()) {
+            const MemoryPartitions::Block *block = g_partitions.find(uid);
+            if (block == nullptr) {
                 ctx.set_gpr(2, 0x800200D3u);
                 return;
             }
             if (out_pointer != 0u && rt.memory().contains(out_pointer, 4u)) {
-                rt.memory().store32(out_pointer, block->second.address);
+                rt.memory().store32(out_pointer, block->address);
             }
             ctx.set_gpr(2, 0u);
         });
     runtime.register_hle("SysMemUserForUser", 0x50F61D8Au, // sceKernelFreeMemoryBlock
         [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
             const auto uid = static_cast<std::int32_t>(ctx.gpr[4]);
-            ctx.set_gpr(2, g_partitions.blocks.erase(uid) == 1u ? 0u : 0x800200D3u);
+            ctx.set_gpr(2, g_partitions.free_block(uid) ? 0u : 0x800200D3u);
         });
 
     runtime.register_hle("Kernel_Library", 0x092968F4u, // sceKernelCpuSuspendIntr
@@ -5428,18 +3856,18 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
         });
     runtime.register_hle("ThreadManForUser", 0x369ED59Du, // sceKernelGetSystemTimeLow
         [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
-            ctx.set_gpr(2, static_cast<std::uint32_t>(g_scheduler.now_us));
+            ctx.set_gpr(2, static_cast<std::uint32_t>(g_scheduler.now_us()));
         });
     runtime.register_hle("ThreadManForUser", 0x82BC5777u, // sceKernelGetSystemTimeWide
         [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
-            ctx.set_gpr(2, static_cast<std::uint32_t>(g_scheduler.now_us));
-            ctx.set_gpr(3, static_cast<std::uint32_t>(g_scheduler.now_us >> 32u));
+            ctx.set_gpr(2, static_cast<std::uint32_t>(g_scheduler.now_us()));
+            ctx.set_gpr(3, static_cast<std::uint32_t>(g_scheduler.now_us() >> 32u));
         });
 
     runtime.register_hle("ThreadManForUser", 0x9ACE131Eu, // sceKernelSleepThread
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { sleep_thread(rt, ctx); });
+        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { g_scheduler.hle_sleep_thread(rt, ctx); });
     runtime.register_hle("ThreadManForUser", 0xD59EAD2Fu, // sceKernelWakeupThread
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { wakeup_thread(rt, ctx); });
+        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { g_scheduler.hle_wakeup_thread(rt, ctx); });
     runtime.register_hle("ThreadManForUser", 0x82826F70u, // sceKernelSleepThreadCB
         [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
             // Spin only the title mount thread: it is created at the movie
@@ -5447,13 +3875,13 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
             // 17) and prevents the scheduler from resuming user_main (63)
             // before the mount and its asset dispatch have run.
             if (g_title_screen.mount_thread_uid() >= 0 &&
-                g_scheduler.current_uid == g_title_screen.mount_thread_uid() &&
+                g_scheduler.current_uid() == g_title_screen.mount_thread_uid() &&
                 tow2::env_present("PSPRECOMP_TOW2_MOUNT_SPIN")) {
                 ctx.set_gpr(2, 0u);
                 return;
             }
             if (tow2::env_present("PSPRECOMP_TOW2_SLEEP_CB_NOW")) {
-                delay_current_thread(rt, ctx, 1000u);
+                g_scheduler.hle_delay_current_thread(rt, ctx, 1000u);
                 return;
             }
             // The module pump (0x08A6C3D8) signals SleepSema and then calls
@@ -5464,88 +3892,90 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
             // other SleepThreadCB users keep true indefinite-sleep semantics.
             if (ctx.gpr[31] == 0x08A70420u &&
                 !tow2::env_present("PSPRECOMP_TOW2_SLEEP_CB_INFINITE")) {
-                delay_current_thread(rt, ctx, 16683u);
+                g_scheduler.hle_delay_current_thread(rt, ctx, 16683u);
                 return;
             }
-            sleep_thread(rt, ctx);
+            g_scheduler.hle_sleep_thread(rt, ctx);
         });
 
     runtime.register_hle("ThreadManForUser", 0x8125221Du, // sceKernelCreateMbx
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { create_mbx(rt, ctx); });
+        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { g_kernel.hle_create_mbx(rt, ctx); });
     runtime.register_hle("ThreadManForUser", 0xE9B3061Eu, // sceKernelSendMbx
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { send_mbx(rt, ctx); });
+        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { g_kernel.hle_send_mbx(rt, ctx); });
     runtime.register_hle("ThreadManForUser", 0x18260574u, // sceKernelReceiveMbx
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { receive_mbx(rt, ctx); });
+        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { g_kernel.hle_receive_mbx(rt, ctx); });
     runtime.register_hle("ThreadManForUser", 0x0D81716Au, // sceKernelPollMbx
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { poll_mbx(rt, ctx); });
+        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { g_kernel.hle_poll_mbx(rt, ctx); });
     runtime.register_hle("ThreadManForUser", 0x86255ADAu, // sceKernelDeleteMbx
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { delete_mbx(rt, ctx); });
+        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { g_kernel.hle_delete_mbx(rt, ctx); });
 
     runtime.register_hle("ThreadManForUser", 0x55C20A00u, // sceKernelCreateEventFlag
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { create_event_flag(rt, ctx); });
+        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { g_kernel.hle_create_event_flag(rt, ctx); });
     runtime.register_hle("ThreadManForUser", 0x1FB15A32u, // sceKernelSetEventFlag
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { set_event_flag(rt, ctx); });
+        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { g_kernel.hle_set_event_flag(rt, ctx, g_intro_movie.video_eof()); });
     runtime.register_hle("ThreadManForUser", 0x812346E4u, // sceKernelClearEventFlag
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { clear_event_flag(rt, ctx); });
+        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { g_kernel.hle_clear_event_flag(rt, ctx, g_intro_movie.video_eof()); });
     runtime.register_hle("ThreadManForUser", 0x402FCF22u, // sceKernelWaitEventFlag
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { wait_event_flag(rt, ctx); });
+        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { g_kernel.hle_wait_event_flag(rt, ctx, g_intro_movie.video_eof()); });
     runtime.register_hle("ThreadManForUser", 0x30FD48F0u, // sceKernelPollEventFlag
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { poll_event_flag(rt, ctx); });
+        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { g_kernel.hle_poll_event_flag(rt, ctx, g_intro_movie.video_eof()); });
     runtime.register_hle("ThreadManForUser", 0xA66B0120u, // sceKernelReferEventFlagStatus
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { refer_event_flag_status(rt, ctx); });
+        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { g_kernel.hle_refer_event_flag_status(rt, ctx); });
     runtime.register_hle("ThreadManForUser", 0xEF9E4C70u, // sceKernelDeleteEventFlag
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { delete_event_flag(rt, ctx); });
+        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { g_kernel.hle_delete_event_flag(rt, ctx); });
 
     runtime.register_hle("ThreadManForUser", 0xB7D098C6u, // sceKernelCreateMutex
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { create_mutex(rt, ctx); });
+        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { g_kernel.hle_create_mutex(rt, ctx); });
     runtime.register_hle("ThreadManForUser", 0xB011B11Fu, // sceKernelLockMutex
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { lock_mutex(rt, ctx); });
+        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { g_kernel.hle_lock_mutex(rt, ctx); });
     runtime.register_hle("ThreadManForUser", 0x6B30100Fu, // sceKernelUnlockMutex
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { unlock_mutex(rt, ctx); });
+        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { g_kernel.hle_unlock_mutex(rt, ctx); });
     runtime.register_hle("ThreadManForUser", 0xF8170FBEu, // sceKernelDeleteMutex
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { delete_mutex(rt, ctx); });
+        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { g_kernel.hle_delete_mutex(rt, ctx); });
 
     runtime.register_hle("ThreadManForUser", 0xD6DA4BA1u, // sceKernelCreateSema
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { create_semaphore(rt, ctx); });
+        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { g_kernel.hle_create_semaphore(rt, ctx); });
     runtime.register_hle("ThreadManForUser", 0x4E3A1105u, // sceKernelWaitSema
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { wait_semaphore(rt, ctx); });
+        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { g_kernel.hle_wait_semaphore(rt, ctx); });
     runtime.register_hle("ThreadManForUser", 0x6D212BACu, // sceKernelWaitSemaCB
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { wait_semaphore(rt, ctx); });
+        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { g_kernel.hle_wait_semaphore(rt, ctx); });
     runtime.register_hle("ThreadManForUser", 0x3F53E640u, // sceKernelSignalSema
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { signal_semaphore(rt, ctx); });
+        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { g_kernel.hle_signal_semaphore(rt, ctx, g_title_screen.mount_thread_uid()); });
     runtime.register_hle("ThreadManForUser", 0x58B1F937u, // sceKernelPollSema
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { poll_semaphore(rt, ctx); });
+        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { g_kernel.hle_poll_semaphore(rt, ctx); });
     runtime.register_hle("ThreadManForUser", 0x28B6489Cu, // sceKernelDeleteSema
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { delete_semaphore(rt, ctx); });
+        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { g_kernel.hle_delete_semaphore(rt, ctx); });
 
     runtime.register_hle("ThreadManForUser", 0xE81CAF8Fu, // sceKernelCreateCallback
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { create_callback(rt, ctx); });
+        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { g_kernel.hle_create_callback(rt, ctx); });
     runtime.register_hle("ThreadManForUser", 0xEDBA5844u, // sceKernelDeleteCallback
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { delete_callback(rt, ctx); });
+        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { g_kernel.hle_delete_callback(rt, ctx); });
     runtime.register_hle("ThreadManForUser", 0x2A3D44FFu, // sceKernelGetCallbackCount
         [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) { ctx.set_gpr(2, 0u); });
     runtime.register_hle("ThreadManForUser", 0x349D6D6Cu, // sceKernelCheckCallback
         [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) { ctx.set_gpr(2, 0u); });
 
     runtime.register_hle("ThreadManForUser", 0x446D8DE6u, // sceKernelCreateThread
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { create_thread(rt, ctx); });
+        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { g_scheduler.hle_create_thread(rt, ctx); });
     runtime.register_hle("ThreadManForUser", 0xF475845Du, // sceKernelStartThread
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { start_thread(rt, ctx); });
+        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { g_scheduler.hle_start_thread(rt, ctx); });
     runtime.register_hle("ThreadManForUser", 0xAA73C935u, // sceKernelExitThread
         [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
-            if (auto current = g_scheduler.threads.find(g_scheduler.current_uid);
-                current != g_scheduler.threads.end()) {
-                current->second.exit_status = ctx.gpr[4];
+            if (Scheduler::ThreadRecord *current =
+                    g_scheduler.find_thread(g_scheduler.current_uid());
+                current != nullptr) {
+                current->exit_status = ctx.gpr[4];
             }
-            complete_current_thread(rt, ctx);
+            g_scheduler.complete_current_thread(rt, ctx);
         });
     runtime.register_hle("ThreadManForUser", 0x809CE29Bu, // sceKernelExitDeleteThread
         [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
-            if (auto current = g_scheduler.threads.find(g_scheduler.current_uid);
-                current != g_scheduler.threads.end()) {
-                current->second.exit_status = ctx.gpr[4];
+            if (Scheduler::ThreadRecord *current =
+                    g_scheduler.find_thread(g_scheduler.current_uid());
+                current != nullptr) {
+                current->exit_status = ctx.gpr[4];
             }
-            complete_current_thread(rt, ctx);
+            g_scheduler.complete_current_thread(rt, ctx);
         });
     runtime.register_hle("ThreadManForUser", 0x9FA03CD3u, // sceKernelDeleteThread
         [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
@@ -5553,40 +3983,41 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
         });
     runtime.register_hle("ThreadManForUser", 0x293B45B8u, // sceKernelGetThreadId
         [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
-            ctx.set_gpr(2, static_cast<std::uint32_t>(g_scheduler.current_uid));
+            ctx.set_gpr(2, static_cast<std::uint32_t>(g_scheduler.current_uid()));
         });
     runtime.register_hle("ThreadManForUser", 0xCEADEB47u, // sceKernelDelayThread
         [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
-            delay_current_thread(rt, ctx, ctx.gpr[4]);
+            g_scheduler.hle_delay_current_thread(rt, ctx, ctx.gpr[4]);
         });
     runtime.register_hle("ThreadManForUser", 0x68DA9E36u, // sceKernelDelayThreadCB
         [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
-            delay_current_thread(rt, ctx, ctx.gpr[4]);
+            g_scheduler.hle_delay_current_thread(rt, ctx, ctx.gpr[4]);
         });
     runtime.register_hle("ThreadManForUser", 0x278C0DF5u, // sceKernelWaitThreadEnd
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { wait_thread_end(rt, ctx); });
+        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { g_scheduler.hle_wait_thread_end(rt, ctx); });
     runtime.register_hle("ThreadManForUser", 0x840E8133u, // sceKernelWaitThreadEndCB
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { wait_thread_end(rt, ctx); });
+        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { g_scheduler.hle_wait_thread_end(rt, ctx); });
     runtime.register_hle("ThreadManForUser", 0x71BC9871u, // sceKernelChangeThreadPriority
         [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
             std::int32_t uid = static_cast<std::int32_t>(ctx.gpr[4]);
-            if (uid == 0) uid = g_scheduler.current_uid;
-            const auto thread = g_scheduler.threads.find(uid);
-            if (thread == g_scheduler.threads.end()) {
+            if (uid == 0) uid = g_scheduler.current_uid();
+            Scheduler::ThreadRecord *thread = g_scheduler.find_thread(uid);
+            if (thread == nullptr) {
                 ctx.set_gpr(2, 0x80020198u);
                 return;
             }
-            thread->second.priority = ctx.gpr[5];
+            thread->priority = ctx.gpr[5];
             ctx.set_gpr(2, 0u);
         });
     runtime.register_hle("ThreadManForUser", 0xEA748E31u, // sceKernelChangeCurrentThreadAttr
         [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
             const std::uint32_t attributes = ctx.gpr[4];
             const std::uint32_t mask = ctx.gpr[5];
-            const auto current = g_scheduler.threads.find(g_scheduler.current_uid);
-            if (current != g_scheduler.threads.end()) {
-                current->second.attributes =
-                    (current->second.attributes & ~mask) | (attributes & mask);
+            Scheduler::ThreadRecord *current =
+                g_scheduler.find_thread(g_scheduler.current_uid());
+            if (current != nullptr) {
+                current->attributes =
+                    (current->attributes & ~mask) | (attributes & mask);
             }
             ctx.set_gpr(2, 0u);
         });
@@ -5600,7 +4031,7 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
     movie_callbacks.reset_event_flag = [](psprecomp::Runtime &api,
                                           const std::string &name,
                                           std::uint32_t pattern) {
-        return reset_named_event_flag(api, name, pattern);
+        return g_kernel.reset_named_event_flag(api, name, pattern);
     };
     g_intro_movie.register_hle(runtime, movie_callbacks);
 
@@ -5771,7 +4202,7 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
                                               << " position="
                                               << psprecomp::hex32(position)
                                               << " frame=" << g_present_count
-                                              << " t_us=" << g_scheduler.now_us
+                                              << " t_us=" << g_scheduler.now_us()
                                               << "\n";
                                 }
                             }
@@ -5792,7 +4223,7 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
                     memory.contains(kSkitController + 8u, 4u)
                         ? memory.load32(kSkitController + 8u) : 0u;
                 std::cerr << "[tow2-skitdiag] frame=" << g_present_count
-                          << " t_us=" << g_scheduler.now_us
+                          << " t_us=" << g_scheduler.now_us()
                           << " ctrl+8=" << psprecomp::hex32(object)
                           << " ctrl+0C="
                           << psprecomp::hex32(memory.load32(kSkitController + 0x0Cu))
@@ -5844,7 +4275,7 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
                             std::cerr << "[tow2-field] retire trigger="
                                       << psprecomp::hex32(trigger)
                                       << " frame=" << g_present_count
-                                      << " t_us=" << g_scheduler.now_us << "\n";
+                                      << " t_us=" << g_scheduler.now_us() << "\n";
                         }
                     }
                     // Model the scenario's actor spawn. The actor getter
@@ -5995,28 +4426,28 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
         });
     runtime.register_hle("sceDisplay", 0x36CDFADEu, // sceDisplayWaitVblankStart
         [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
-            g_scheduler.now_us += 16683u;
+            g_scheduler.advance_time(16683u);
             ctx.set_gpr(2, 0u);
         });
     runtime.register_hle("sceDisplay", 0x46F186C3u, // sceDisplayWaitVblankStartCB
         [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
-            g_scheduler.now_us += 16683u;
+            g_scheduler.advance_time(16683u);
             ctx.set_gpr(2, 0u);
         });
     runtime.register_hle("sceDisplay", 0x8EB9EC49u, // sceDisplayWaitVblankCB
         [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
-            g_scheduler.now_us += 16683u;
+            g_scheduler.advance_time(16683u);
             ctx.set_gpr(2, 0u);
         });
     runtime.register_hle("sceDisplay", 0x984C27E7u, // sceDisplayWaitVblank
         [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
-            g_scheduler.now_us += 16683u;
+            g_scheduler.advance_time(16683u);
             ctx.set_gpr(2, 0u);
         });
     runtime.register_hle("sceDisplay", 0x9C6EAAD7u, // sceDisplayGetVcount
         [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
             const std::uint32_t vcount =
-                static_cast<std::uint32_t>(g_scheduler.now_us / 16683u);
+                static_cast<std::uint32_t>(g_scheduler.now_us() / 16683u);
             g_intro_movie.observe_vcount(rt, ctx, vcount);
             ctx.set_gpr(2, vcount);
         });
@@ -6047,7 +4478,7 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
                 ctx.set_gpr(2, 0u);
                 return;
             }
-            std::uint32_t buttons = g_pad_input.injected_pad_mask(g_scheduler.now_us);
+            std::uint32_t buttons = g_pad_input.injected_pad_mask(g_scheduler.now_us());
             if (tow2::env_present("PSPRECOMP_TOW2_CTRL_DIAG")) {
                 static std::uint64_t reads = 0u;
                 ++reads;
@@ -6056,7 +4487,7 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
                     if (logged++ < 240u) {
                         std::cerr << "[tow2-ctrl] reads=" << reads
                                   << " frame=" << g_present_count
-                                  << " t_us=" << g_scheduler.now_us
+                                  << " t_us=" << g_scheduler.now_us()
                                   << " buttons=" << psprecomp::hex32(buttons)
                                   << " ra=" << psprecomp::hex32(ctx.gpr[31])
                                   << "\n";
@@ -6066,9 +4497,9 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
             for (std::uint32_t index = 0; index < count; ++index) {
                 const std::uint32_t at = buffer + index * 16u;
                 rt.memory().zero(at, 16u);
-                rt.memory().store32(at, static_cast<std::uint32_t>(g_scheduler.now_us));
+                rt.memory().store32(at, static_cast<std::uint32_t>(g_scheduler.now_us()));
                 rt.memory().store32(at + 4u, buttons);
-                rt.memory().store32(at + 8u, g_pad_input.injected_analog(g_scheduler.now_us));
+                rt.memory().store32(at + 8u, g_pad_input.injected_analog(g_scheduler.now_us()));
                 rt.memory().store32(at + 12u, 0u);
             }
             ctx.set_gpr(2, count);
@@ -6662,7 +5093,7 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
         enqueue_audio(rt, channel, volume, volume, buffer);
         const std::uint32_t frames =
             channel < 8u ? g_audio_channel_samples[channel] : 0u;
-        delay_current_thread(rt, ctx, audio_pacing_us(
+        g_scheduler.hle_delay_current_thread(rt, ctx, audio_pacing_us(
             static_cast<int>(std::min<std::uint32_t>(channel, 31u)), frames,
             200u));
     };
@@ -6676,7 +5107,7 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
         enqueue_audio(rt, channel, left, right, buffer);
         const std::uint32_t frames =
             channel < 8u ? g_audio_channel_samples[channel] : 0u;
-        delay_current_thread(rt, ctx, audio_pacing_us(
+        g_scheduler.hle_delay_current_thread(rt, ctx, audio_pacing_us(
             static_cast<int>(std::min<std::uint32_t>(channel, 31u)), frames,
             200u));
     };
@@ -6973,7 +5404,7 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
         // Model the grain duration so the sound thread yields instead of
         // spinning and starving the file/title threads.  The queue-aware
         // variant slows the guest when it has already outrun the device.
-        delay_current_thread(rt, ctx, audio_pacing_us(
+        g_scheduler.hle_delay_current_thread(rt, ctx, audio_pacing_us(
             8, static_cast<std::uint32_t>(frames), 80u));
         ctx.set_gpr(2, 0u);
     };
@@ -7320,7 +5751,7 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
             ctx.set_gpr(2, in_main_module ? 1u : 0x80020130u);
         });
 
-    const std::uint64_t interval = timeslice_interval();
+    const std::uint64_t interval = Scheduler::timeslice_interval();
     if (interval != 0u) {
         psprecomp::set_runtime_starvation_hook(&starvation_preempt, interval);
     }

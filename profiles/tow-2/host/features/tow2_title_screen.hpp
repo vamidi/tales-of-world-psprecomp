@@ -1,6 +1,8 @@
 #pragma once
 
 #include "psprecomp/runtime.hpp"
+#include "kernel/tow2_memory_partitions.hpp"
+#include "kernel/tow2_scheduler.hpp"
 
 #include <cstdint>
 
@@ -56,48 +58,22 @@ namespace tow2::features::title_screen {
 
 class TitleScreenFeature {
 public:
-    // Host services the title feature needs from the scheduler core in
-    // tow2_hle.cpp. Keeping them as plain function pointers avoids coupling
-    // this file to the scheduler's private types.
-    struct KernelBridge {
-        // Create a guest thread with a zeroed initial context and return its
-        // uid (positive) or scheduler error code (negative). Arguments map to
-        // sceKernelCreateThread's a0..a3 (name=0, entry, priority, stack size).
-        std::int32_t (*create_thread)(psprecomp::Runtime &runtime,
-                                      std::uint32_t entry,
-                                      std::uint32_t priority,
-                                      std::uint32_t stack_size) = nullptr;
-
-        // Start a previously created guest thread (sceKernelStartThread with
-        // no argument block).
-        void (*start_thread)(psprecomp::Runtime &runtime, std::int32_t uid) = nullptr;
-
-        // Park user_main until the title mount completes
-        // (PSPRECOMP_TOW2_HOLD_USER_MAIN=1). Used by the mount-thread probe.
-        void (*hold_user_main)(psprecomp::Runtime &runtime) = nullptr;
-
-        // Allocate/zero a 0x40-byte GE context block from the partition arena
-        // and publish it at 0x08D03100.
-        void (*seed_ge_context)(psprecomp::Runtime &runtime) = nullptr;
-
-        // Set the title-scan container probe countdown in the HLE diagnostics.
-        void (*arm_container_drive_probe)() = nullptr;
-    };
-
-    TitleScreenFeature() = default;
+    // The scheduler spawns/holds threads; the partition arena supplies the
+    // title's zeroed GE-context scratch block.
+    TitleScreenFeature(Scheduler &scheduler, MemoryPartitions &partitions);
     TitleScreenFeature(const TitleScreenFeature &) = delete;
     TitleScreenFeature &operator=(const TitleScreenFeature &) = delete;
-
     // Registers the reserved title thread entry points (0x0F000000..0x0F000003)
     // and the optional GE draw stub when their environment gates are active.
     // Must be called once from register_hle before Runtime::run.
-    void register_hle(psprecomp::Runtime &runtime, const KernelBridge &bridge);
+    void register_hle(psprecomp::Runtime &runtime);
 
     // Called by sceKernelDeleteThread when the movie's "soundThread" exits.
     // Under PSPRECOMP_TOW2_TITLE_TRIGGER this runs the title handoff: records
     // the title object, clears the movie flag, optionally forces the scene
     // active/id, and spawns the four title threads (or the mount-thread probe).
-    void on_sound_thread_deleted(psprecomp::Runtime &runtime,
+    // Returns true when the mount-thread probe created and started its thread.
+    bool on_sound_thread_deleted(psprecomp::Runtime &runtime,
                                  psprecomp::AllegrexContext &ctx);
 
     // Boot-time diagnostic probe (PSPRECOMP_TOW2_SCAN_TITLE_PTR): logs relocated
@@ -139,11 +115,16 @@ private:
     // Logs the current active scene pointer and id with a title prefix.
     static void log_scene_state(psprecomp::Runtime &runtime, const char *tag);
 
-    // Create and immediately start a guest thread through bridge_.
+    // Create and immediately start a guest thread through the scheduler.
     std::int32_t spawn_thread(psprecomp::Runtime &runtime, std::uint32_t entry,
                               std::uint32_t priority, std::uint32_t stack_size);
 
-    KernelBridge bridge_{};
+    // Reserve and publish a zeroed 0x40-byte guest GE context when the GE
+    // descriptor area at 0x08D030D0 is mapped.
+    void seed_ge_context(psprecomp::Runtime &runtime);
+
+    Scheduler &scheduler_;
+    MemoryPartitions &partitions_;
     std::uint32_t title_object_ = 0u;     // captured title object (0x08D14F10)
     std::uint32_t title_archive_buffer_ = 0u; // raw archive guest buffer
     std::uint32_t title_archive_bytes_ = 0u;  // raw archive byte count

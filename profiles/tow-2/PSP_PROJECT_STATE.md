@@ -91,10 +91,19 @@ Last verified result:
     periodic Start+Cross `PSPRECOMP_TOW2_PRESS_START` helper, and the menu
     input trace override.
 - `tow2_isolated_aot.{hpp,cpp}` holds the shared synchronous isolated guest
-  call helper used by title/field probes. `tow2_hle.cpp` keeps the scheduler,
-  kernel objects, I/O/VFS/EZBIND, fonts, audio HLE and the remaining game
-  models; its top comment now documents the layout and guest-state
-  conventions.
+  call helper used by title/field probes. `tow2_hle.cpp` keeps I/O/VFS/EZBIND,
+  modules, fonts, audio HLE, display and the remaining game models; its top
+  comment documents the layout and guest-state conventions.
+- Kernel subsystems are now classes under `host/kernel/`:
+  - `MemoryPartitions` (`tow2_memory_partitions.{hpp,cpp}`) - allocation arena,
+    block table, scratch reservations.
+  - `Scheduler` (`tow2_scheduler.{hpp,cpp}`) - threads, ready queue, delays,
+    thread-end waits, timeslice preemption and thread HLE operations.
+  - `KernelObjects` (`tow2_kernel_objects.{hpp,cpp}`) - semaphores, mutexes,
+    event flags, mailboxes, callbacks, SleepSema/vblank model and diagnostics.
+  `tow2_hle.cpp` owns one instance of each; `TitleScreenFeature` now takes
+  `Scheduler&` and `MemoryPartitions&` directly and the old `KernelBridge`
+  callback struct was removed.
 - Each feature module exposes a class with private state
   (`TitleScreenFeature`, `IntroMovieFeature`, `PadInputFeature`) while keeping
   the `.hpp` interface / `.cpp` implementation split; the HLE core owns one

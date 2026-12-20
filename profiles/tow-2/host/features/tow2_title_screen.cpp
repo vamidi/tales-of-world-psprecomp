@@ -40,18 +40,30 @@ bool isolated(psprecomp::Runtime &runtime, psprecomp::AllegrexContext &ctx,
 
 TitleScreenFeature *TitleScreenFeature::s_active_ = nullptr;
 
+TitleScreenFeature::TitleScreenFeature(Scheduler &scheduler,
+                                       MemoryPartitions &partitions)
+    : scheduler_(scheduler), partitions_(partitions) {}
+
 // Create and immediately start a guest thread through the scheduler bridge.
 // Returns the created uid (positive) or the negative guest error code.
 std::int32_t TitleScreenFeature::spawn_thread(psprecomp::Runtime &runtime,
                                               std::uint32_t entry,
                                               std::uint32_t priority,
                                               std::uint32_t stack_size) {
-    if (bridge_.create_thread == nullptr) return -1;
     const std::int32_t uid =
-        bridge_.create_thread(runtime, entry, priority, stack_size);
-    if (uid > 0 && bridge_.start_thread != nullptr)
-        bridge_.start_thread(runtime, uid);
+        scheduler_.create_guest_thread(runtime, entry, priority, stack_size);
+    if (uid > 0) scheduler_.start_guest_thread(runtime, uid);
     return uid;
+}
+
+void TitleScreenFeature::seed_ge_context(psprecomp::Runtime &runtime) {
+    if (!runtime.memory().contains(0x08D030D0u, 0x34u)) return;
+    const std::uint32_t scratch = partitions_.reserve_anonymous(
+        runtime, 0x40u, scheduler_.next_stack_top());
+    if (scratch == 0u) return;
+    runtime.memory().store32(0x08D03100u, scratch);
+    std::cerr << "[tow2-title] seeded GE context="
+              << psprecomp::hex32(scratch) << "\n";
 }
 
 // Entry for 0x0F000000: the title creator thread. It passes the active scene
@@ -127,9 +139,7 @@ void TitleScreenFeature::ge_draw_stub(psprecomp::Runtime &,
     ctx.pc = ctx.gpr[31];
 }
 
-void TitleScreenFeature::register_hle(psprecomp::Runtime &runtime,
-                                      const KernelBridge &bridge) {
-    bridge_ = bridge;
+void TitleScreenFeature::register_hle(psprecomp::Runtime &runtime) {
     s_active_ = this;
     if (!tow2::env_present("PSPRECOMP_TOW2_TITLE_TRIGGER")) return;
 
@@ -149,9 +159,10 @@ void TitleScreenFeature::register_hle(psprecomp::Runtime &runtime,
     }
 }
 
-void TitleScreenFeature::on_sound_thread_deleted(
+bool TitleScreenFeature::on_sound_thread_deleted(
     psprecomp::Runtime &runtime, psprecomp::AllegrexContext &ctx) {
-    if (!tow2::env_present("PSPRECOMP_TOW2_TITLE_TRIGGER")) return;
+    bool mount_thread_started = false;
+    if (!tow2::env_present("PSPRECOMP_TOW2_TITLE_TRIGGER")) return false;
 
     // The title object is published at 0x08D14F10 when the opening movie
     // ends. Record it and the current scene object (0x08D14F2C).
@@ -304,10 +315,9 @@ void TitleScreenFeature::on_sound_thread_deleted(
                                       "tow2_ge_draw_stub_trigger");
         }
         // Seed a zeroed GE context for the title's first draw. The scratch
-        // block is carved from the partition arena (hle callback) and its
-        // pointer stored at 0x08D03100 when the descriptor area exists.
-        if (bridge_.seed_ge_context != nullptr)
-            bridge_.seed_ge_context(runtime);
+        // block is carved from the partition arena and its pointer stored at
+        // 0x08D03100 when the descriptor area exists.
+        seed_ge_context(runtime);
 
         // Run the title load routine 0x08A4B0FC(title_object).
         psprecomp::AllegrexContext load_ctx = ctx;
@@ -357,14 +367,9 @@ void TitleScreenFeature::on_sound_thread_deleted(
                 std::cerr << "[tow2-title] mount thread uid=" << mount_uid
                           << "\n";
                 mount_thread_uid_ = mount_uid;
-                if (tow2::env_present("PSPRECOMP_TOW2_DRIVE_CONTAINER") &&
-                    bridge_.arm_container_drive_probe != nullptr) {
-                    bridge_.arm_container_drive_probe();
-                }
-                if (tow2::env_present("PSPRECOMP_TOW2_HOLD_USER_MAIN") &&
-                    bridge_.hold_user_main != nullptr) {
-                    bridge_.hold_user_main(runtime);
-                }
+                mount_thread_started = true;
+                if (tow2::env_present("PSPRECOMP_TOW2_HOLD_USER_MAIN"))
+                    scheduler_.hold_user_main_for_mount();
             } else {
                 std::cerr << "[tow2-title] mount thread create failed="
                           << psprecomp::hex32(static_cast<std::uint32_t>(mount_uid))
@@ -462,6 +467,7 @@ void TitleScreenFeature::on_sound_thread_deleted(
             }
         }
     }
+    return mount_thread_started;
 }
 
 void TitleScreenFeature::scan_title_pointers(psprecomp::Runtime &runtime) {
