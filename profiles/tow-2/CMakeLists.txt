@@ -23,6 +23,10 @@ endif()
 set(TOW2_HOST_SOURCES
     host/tow2_bootstrap.cpp
     host/tow2_hle.cpp
+    host/tow2_isolated_aot.cpp
+    host/features/tow2_pad_input.cpp
+    host/features/tow2_intro_movie.cpp
+    host/features/tow2_title_screen.cpp
     host/tow2_audio_mix.cpp
     host/tow2_mpeg.cpp
     host/tow2_atrac.cpp

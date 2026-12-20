@@ -3,6 +3,7 @@
 #include "vcs_config.hpp"
 #include "vcs_project2dfx.hpp"
 #include "vcs_fps_overlay.hpp"
+#include "tow2_env.hpp"
 
 #include "psprecomp/common.hpp"
 
@@ -144,7 +145,7 @@ inline void divide4_same_denominator(float n0, float n1, float n2, float n3,
 // directly.  The GE list runs on one thread, so plain counters suffice; the
 // clock reads are only taken when the diagnostic is on.
 bool ge_phase_diag_enabled() noexcept {
-    static const bool enabled = std::getenv("PSPRECOMP_GE_PHASE_DIAG") != nullptr;
+    static const bool enabled = tow2::env_present("PSPRECOMP_GE_PHASE_DIAG");
     return enabled;
 }
 std::uint64_t g_ge_pixel_ns{};
@@ -188,7 +189,7 @@ struct PhaseTimer {
 // 1 to restore it for an A/B or for the transfer self-test.
 bool legacy_vertex_staging_enabled() noexcept {
     static const bool enabled = [] {
-        const char *text = std::getenv("PSPRECOMP_GE_GPU_STAGE_VERTICES");
+        const char *text = tow2::env_value("PSPRECOMP_GE_GPU_STAGE_VERTICES");
         return text != nullptr && *text != '\0' && std::strcmp(text, "0") != 0;
     }();
     return enabled;
@@ -199,7 +200,7 @@ bool gpu_hardware_transform_enabled() noexcept {
     // Rendering.HardwareTransform decides; the environment variable still wins
     // when set, so an A/B in one binary stays possible.
     static const bool enabled = [] {
-        const char *text = std::getenv("PSPRECOMP_GE_GPU_HW_TRANSFORM");
+        const char *text = tow2::env_value("PSPRECOMP_GE_GPU_HW_TRANSFORM");
         if (text != nullptr && *text != '\0') return std::strcmp(text, "0") != 0;
         const vcs::VcsConfiguration &config = vcs::vcs_configuration();
         return config.initialized && config.rendering.hardware_transform;
@@ -227,7 +228,7 @@ bool gpu_hardware_transform_enabled() noexcept {
 // PSPRECOMP_GE_GPU_HW_CULL=1 re-enables it for whoever debugs it next.
 bool gpu_hardware_cull_enabled() noexcept {
     static const bool enabled = [] {
-        const char *text = std::getenv("PSPRECOMP_GE_GPU_HW_CULL");
+        const char *text = tow2::env_value("PSPRECOMP_GE_GPU_HW_CULL");
         return text != nullptr && *text != '\0' && std::strcmp(text, "0") != 0;
     }();
     return enabled;
@@ -238,7 +239,7 @@ bool gpu_hardware_cull_enabled() noexcept {
 std::int64_t parallel_pixel_threshold() noexcept {
     static const std::int64_t threshold = [] {
         constexpr std::int64_t default_value = 2048;
-        const char *text = std::getenv("PSPRECOMP_RASTER_PARALLEL_PIXELS");
+        const char *text = tow2::env_value("PSPRECOMP_RASTER_PARALLEL_PIXELS");
         if (text == nullptr || *text == '\0') return default_value;
         char *end = nullptr;
         const unsigned long long value = std::strtoull(text, &end, 10);
@@ -258,7 +259,7 @@ bool parallel_vertex_decode_enabled() noexcept {
     // Stage 41+ experiment: keep opt-in until physical Windows/Vulkan parity
     // is established against the last known-good Stage 40 run.
     static const bool enabled = [] {
-        const char *text = std::getenv("PSPRECOMP_GE_PARALLEL_VERTEX_DECODE");
+        const char *text = tow2::env_value("PSPRECOMP_GE_PARALLEL_VERTEX_DECODE");
         return text != nullptr && *text != '\0' && std::strcmp(text, "0") != 0 &&
                std::strcmp(text, "false") != 0 && std::strcmp(text, "FALSE") != 0 &&
                std::strcmp(text, "off") != 0 && std::strcmp(text, "OFF") != 0;
@@ -272,7 +273,7 @@ bool packed_0115_gpu_decode_enabled() noexcept {
     // the old parallel-decode experiment this removes CPU work instead of
     // distributing it across more host threads. Keep an A/B switch for parity.
     static const bool enabled = [] {
-        const char *text = std::getenv("PSPRECOMP_DX12_PACKED_0115");
+        const char *text = tow2::env_value("PSPRECOMP_DX12_PACKED_0115");
         if (text == nullptr || *text == '\0') return true;
         return std::strcmp(text, "0") != 0 &&
                std::strcmp(text, "false") != 0 && std::strcmp(text, "FALSE") != 0 &&
@@ -285,7 +286,7 @@ bool direct_nonindexed_gpu_draw_enabled() noexcept {
     // Stage 43 vkCmdDraw fast path is also isolated behind an explicit switch
     // while the crash fix is validated on the user's physical driver.
     static const bool enabled = [] {
-        const char *text = std::getenv("PSPRECOMP_GE_DIRECT_NONINDEXED_DRAW");
+        const char *text = tow2::env_value("PSPRECOMP_GE_DIRECT_NONINDEXED_DRAW");
         return text != nullptr && *text != '\0' && std::strcmp(text, "0") != 0 &&
                std::strcmp(text, "false") != 0 && std::strcmp(text, "FALSE") != 0 &&
                std::strcmp(text, "off") != 0 && std::strcmp(text, "OFF") != 0;
@@ -296,7 +297,7 @@ bool direct_nonindexed_gpu_draw_enabled() noexcept {
 std::size_t parallel_vertex_decode_threshold(bool expensive_vertex) noexcept {
     static const std::size_t simple_threshold = [] {
         constexpr std::size_t default_value = 256u;
-        const char *text = std::getenv("PSPRECOMP_GE_PARALLEL_VERTEX_THRESHOLD");
+        const char *text = tow2::env_value("PSPRECOMP_GE_PARALLEL_VERTEX_THRESHOLD");
         if (text == nullptr || *text == '\0') return default_value;
         char *end = nullptr;
         const unsigned long long value = std::strtoull(text, &end, 10);
@@ -318,7 +319,7 @@ unsigned parallel_vertex_decode_max_participants() noexcept {
     // A/B tuning without rebuilding.
     static const unsigned participants = [] {
         constexpr unsigned default_value = 6u;
-        const char *text = std::getenv("PSPRECOMP_GE_PARALLEL_VERTEX_MAX_WORKERS");
+        const char *text = tow2::env_value("PSPRECOMP_GE_PARALLEL_VERTEX_MAX_WORKERS");
         if (text == nullptr || *text == '\0') return default_value;
         char *end = nullptr;
         const unsigned long value = std::strtoul(text, &end, 10);
@@ -428,7 +429,7 @@ private:
         unsigned requested = std::thread::hardware_concurrency();
         if (requested == 0u) requested = 1u;
         bool explicitly_configured = false;
-        if (const char *text = std::getenv("PSPRECOMP_RASTER_THREADS")) {
+        if (const char *text = tow2::env_value("PSPRECOMP_RASTER_THREADS")) {
             char *end = nullptr;
             const unsigned long value = std::strtoul(text, &end, 10);
             if (end != text && *end == '\0' && value >= 1u && value <= kMaxThreads) {
@@ -1904,7 +1905,7 @@ std::uint32_t texture_address(const std::array<std::uint32_t, 256> &commands) no
 // structural fix that removes the conditions entirely is the GPU-to-GPU path.
 bool software_raster_skipped(const std::array<std::uint32_t, 256> &commands) noexcept {
     static const bool skip_everything = [] {
-        const char *value = std::getenv("PSPRECOMP_GE_GPU_SKIP_SOFTWARE_RASTER");
+        const char *value = tow2::env_value("PSPRECOMP_GE_GPU_SKIP_SOFTWARE_RASTER");
         if (value != nullptr && *value != '\0') return *value != '0';
         // Native DX12 GE is authoritative. The first physical Stage 44.6 run
         // exposed that the old conservative policy still CPU-rasterized most
@@ -1915,11 +1916,11 @@ bool software_raster_skipped(const std::array<std::uint32_t, 256> &commands) noe
                cfg.rendering.dx12_ge_color;
     }();
     static const bool skip_owned = [] {
-        const char *value = std::getenv("PSPRECOMP_GE_GPU_SKIP_OWNED_RASTER");
+        const char *value = tow2::env_value("PSPRECOMP_GE_GPU_SKIP_OWNED_RASTER");
         return value == nullptr || (*value != '\0' && *value != '0');
     }();
     static const bool skip_displayed = [] {
-        const char *value = std::getenv("PSPRECOMP_GE_GPU_SKIP_DISPLAYED_RASTER");
+        const char *value = tow2::env_value("PSPRECOMP_GE_GPU_SKIP_DISPLAYED_RASTER");
         return value == nullptr || (*value != '\0' && *value != '0');
     }();
     if (!ge_gpu_backend_active()) return false;
@@ -2523,7 +2524,7 @@ bool decode_texture_rgba_into(const psprecomp::GuestMemory &memory,
     };
 
     static const bool parallel_texture_decode = [] {
-        const char *text = std::getenv("PSPRECOMP_GE_PARALLEL_TEXTURE_DECODE");
+        const char *text = tow2::env_value("PSPRECOMP_GE_PARALLEL_TEXTURE_DECODE");
         return text == nullptr || (*text != '\0' && std::strcmp(text, "0") != 0);
     }();
     RowWorkerPool &pool = RowWorkerPool::instance();
@@ -3387,7 +3388,7 @@ Color gpu_draw_debug_color(const GeGpuDrawDescriptor &draw) noexcept {
 
 bool gpu_geometry_debug_colors_enabled() noexcept {
     static const bool enabled = [] {
-        const char *value = std::getenv("PSPRECOMP_GE_GPU_GEOMETRY_DEBUG_COLORS");
+        const char *value = tow2::env_value("PSPRECOMP_GE_GPU_GEOMETRY_DEBUG_COLORS");
         return value != nullptr && *value != '\0' && std::strcmp(value, "0") != 0;
     }();
     return enabled;
@@ -3396,7 +3397,7 @@ bool gpu_geometry_debug_colors_enabled() noexcept {
 
 bool gpu_force_white_vertex_colors_enabled() noexcept {
     static const bool enabled = [] {
-        const char *value = std::getenv("PSPRECOMP_GE_GPU_FORCE_WHITE_VERTEX");
+        const char *value = tow2::env_value("PSPRECOMP_GE_GPU_FORCE_WHITE_VERTEX");
         return value != nullptr && *value != '\0' && std::strcmp(value, "0") != 0;
     }();
     return enabled;
@@ -4340,7 +4341,7 @@ bool render_ge_primitive(psprecomp::GuestMemory &memory,
     // PSPRECOMP_GE_GPU_HW_LIT=0 restores the Stage 39 behaviour of refusing
     // every lit draw, for A/B in one binary.
     static const bool hw_lit_enabled = [] {
-        const char *text = std::getenv("PSPRECOMP_GE_GPU_HW_LIT");
+        const char *text = tow2::env_value("PSPRECOMP_GE_GPU_HW_LIT");
         return text == nullptr || (*text != '\0' && std::strcmp(text, "0") != 0);
     }();
     const bool lighting_on = (data24(commands[0x17u]) & 1u) != 0u;

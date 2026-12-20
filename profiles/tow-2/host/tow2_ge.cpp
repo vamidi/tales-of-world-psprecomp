@@ -1,6 +1,18 @@
+// GE display-list queue for the ToW2 host.
+//
+// This file is the PSP GE (Graphics Engine) HLE front-end: it decodes the
+// guest's 32-bit display-list command stream (vertex/index addresses, primitive
+// commands, jumps/calls, finish/sync markers), manages the pending-list queue
+// and the GE callback, and hands rendering to the profile's software/GPU
+// renderer in ge/ge_renderer.cpp. `ge_set_framebuffer` syncs pending work and
+// presents the guest framebuffer through tow2_window.cpp.
+//
+// Guest GE display-list words are big-endian 32-bit: top byte is the command
+// opcode, low 24 bits its argument (constants kGeCommand* below).
 #include "tow2_ge.hpp"
 #include "tow2_window.hpp"
 #include "ge/ge_renderer.hpp"
+#include "tow2_env.hpp"
 
 #include "psprecomp/common.hpp"
 
@@ -71,7 +83,7 @@ std::uint64_t g_commands_executed{};
 std::uint64_t g_lists_executed{};
 
 bool ge_stats() {
-    static const bool enabled = std::getenv("PSPRECOMP_GE_STATS") != nullptr;
+    static const bool enabled = tow2::env_present("PSPRECOMP_GE_STATS");
     return enabled;
 }
 
@@ -94,7 +106,7 @@ bool ge_word_nonzero(psprecomp::GuestMemory &memory, std::uint32_t address) {
 
 void trace_sublist(psprecomp::GuestMemory &memory, const char *kind,
                    std::uint32_t list, std::uint32_t target) {
-    if (std::getenv("PSPRECOMP_TOW2_GE_SUBLIST_TRACE") == nullptr) return;
+    if (!tow2::env_present("PSPRECOMP_TOW2_GE_SUBLIST_TRACE")) return;
     static std::uint32_t calls = 0u;
     if (calls++ >= 24u) return;
     std::cerr << "[tow2-ge-sub] " << kind
@@ -122,9 +134,9 @@ void trace_sublist(psprecomp::GuestMemory &memory, const char *kind,
 }
 
 bool run_list(psprecomp::Runtime &runtime, std::uint32_t list, std::uint32_t stall) {
-    if (std::getenv("PSPRECOMP_TOW2_GE_DISABLE") != nullptr) return true;
+    if (tow2::env_present("PSPRECOMP_TOW2_GE_DISABLE")) return true;
     auto &memory = runtime.memory();
-    if (std::getenv("PSPRECOMP_TOW2_GE_SUBLIST_TRACE") != nullptr) {
+    if (tow2::env_present("PSPRECOMP_TOW2_GE_SUBLIST_TRACE")) {
         static bool saw_nonzero = false;
         if (!saw_nonzero && ge_word_nonzero(memory, 0x084A0000u)) {
             saw_nonzero = true;
@@ -168,7 +180,7 @@ bool run_list(psprecomp::Runtime &runtime, std::uint32_t list, std::uint32_t sta
     }
 
     static const std::uint32_t command_limit = [] {
-        const char *text = std::getenv("PSPRECOMP_TOW2_GE_COMMAND_LIMIT");
+        const char *text = tow2::env_value("PSPRECOMP_TOW2_GE_COMMAND_LIMIT");
         return text != nullptr ? static_cast<std::uint32_t>(
             std::strtoul(text, nullptr, 0)) : 100000u;
     }();
@@ -308,7 +320,7 @@ bool run_list(psprecomp::Runtime &runtime, std::uint32_t list, std::uint32_t sta
         case kGeCommandFinish:
             return true;
         default:
-            if (std::getenv("PSPRECOMP_TOW2_GE_OPCODE_DIAG") != nullptr &&
+            if (tow2::env_present("PSPRECOMP_TOW2_GE_OPCODE_DIAG") &&
                 op >= 0x20u && op <= 0x2Fu) {
                 static std::uint32_t logged = 0u;
                 if (logged++ < 200u) {
@@ -327,7 +339,7 @@ bool run_list(psprecomp::Runtime &runtime, std::uint32_t list, std::uint32_t sta
 
     std::cerr << "[tow2-ge] list " << psprecomp::hex32(start)
               << " exceeded the command limit\n";
-    if (std::getenv("PSPRECOMP_TOW2_GE_BAD_LIST_DUMP") != nullptr) {
+    if (tow2::env_present("PSPRECOMP_TOW2_GE_BAD_LIST_DUMP")) {
         static std::uint32_t dumped = 0u;
         if (dumped < 8u) {
             ++dumped;
@@ -363,7 +375,7 @@ void ge_reset() {
 
 void trace_ge_list_meta(psprecomp::GuestMemory &memory, std::uint32_t list,
                         std::uint32_t stall) {
-    if (std::getenv("PSPRECOMP_TOW2_GE_STALL_DIAG") == nullptr) return;
+    if (!tow2::env_present("PSPRECOMP_TOW2_GE_STALL_DIAG")) return;
     static std::uint32_t logged = 0u;
     if (logged++ >= 24u) return;
     std::cerr << "[tow2-ge-meta] list=" << psprecomp::hex32(list)
@@ -399,7 +411,7 @@ void execute_ge_list(psprecomp::Runtime &runtime, std::uint32_t list,
     // targets (the Switch build, or an emulator running it) this separates
     // "the game logic is slow" from "the GE pixel loop is slow".
     static const bool time_diag =
-        std::getenv("PSPRECOMP_TOW2_GE_TIME_DIAG") != nullptr;
+        tow2::env_present("PSPRECOMP_TOW2_GE_TIME_DIAG");
     static std::uint64_t timed_lists = 0u;
     static double timed_ms = 0.0;
     const auto started = std::chrono::steady_clock::now();

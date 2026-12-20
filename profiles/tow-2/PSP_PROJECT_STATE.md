@@ -70,6 +70,41 @@ Last verified result:
 - The run then continues to the dispatch limit at `0x08A5F69C` without a
   guest fault when the mount/find probes are disabled.
 
+## Host refactor: getenv_s and feature modules (2026-12-20)
+
+- Every environment lookup in the tow-2 host now goes through
+  `host/tow2_env.hpp`: `env_value()` copies the value via `getenv_s` into a
+  thread-local 8-slot ring and `env_present()` preserves the old
+  `!= nullptr` presence check. Only the non-MSVC (devkitPro/newlib Switch)
+  path keeps a plain `getenv` fallback because Annex K `getenv_s` is absent
+  there.
+- Game-flow features now live as separate modules under `host/features/`:
+  - `tow2_title_screen.{hpp,cpp}` - title object/archive state, the four
+    reserved title thread entries (0x0F000000..0x0F000003), the soundThread
+    deletion handoff under `PSPRECOMP_TOW2_TITLE_TRIGGER`, scene/archive/mount
+    probes, the GE draw stub, and the boot pointer scan moved out of
+    `tow2_bootstrap.cpp`.
+  - `tow2_intro_movie.{hpp,cpp}` - PSMF/ATRAC host decoders, guest
+    ringbuffer/AU model, every `sceMpeg` import, the movie-path
+    `sceDmacMemcpy` present, video-EOF handling and movie diagnostics.
+  - `tow2_pad_input.{hpp,cpp}` - deterministic pad/analog scripts, the
+    periodic Start+Cross `PSPRECOMP_TOW2_PRESS_START` helper, and the menu
+    input trace override.
+- `tow2_isolated_aot.{hpp,cpp}` holds the shared synchronous isolated guest
+  call helper used by title/field probes. `tow2_hle.cpp` keeps the scheduler,
+  kernel objects, I/O/VFS/EZBIND, fonts, audio HLE and the remaining game
+  models; its top comment now documents the layout and guest-state
+  conventions.
+- Each new module documents its guest memory map, properties, functions and
+  environment switches in-code.
+- Verified: `Tow2Native` builds cleanly; a 300k-dispatch smoke run reaches
+  the same dispatch-limit stop with the moved movie diagnostics reporting
+  (`[tow2-movie-stop]`).
+- Split candidates for discussion: character creation/charmake, field/scene
+  models, skit pacing, audio HLE (sceAudio/SAS/ATRAC), scheduler + kernel
+  objects, IoFileMgr/VFS/EZBIND, tracing/diagnostic hooks, and the GE host
+  renderer layer.
+
 ## AOT coverage audit — nothing left to recompile (2026-12-13)
 
 Checked whether any guest function is still missing from the corpus before

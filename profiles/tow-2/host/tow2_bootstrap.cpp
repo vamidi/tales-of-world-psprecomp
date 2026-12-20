@@ -1,9 +1,15 @@
+// Shared profile bootstrap for the Windows and Switch ToW2 executables.
+// Loads the guest EBOOT ELF at 0x08804000, relocates it, reserves the module
+// stack, registers generated AOT functions + HLE handlers + overrides, then
+// enters the runtime event loop and reports shutdown state.
 #include "tow2_bootstrap.hpp"
+#include "tow2_env.hpp"
 
 #include "psprecomp/common.hpp"
 #include "psprecomp/elf32.hpp"
 #include "psprecomp/runtime.hpp"
 #include "tow2_audio.hpp"
+#include "features/tow2_title_screen.hpp"
 #include "tow2_hle.h"
 #include "tow2_window.hpp"
 
@@ -18,36 +24,6 @@ namespace tow2 {
 namespace {
 
 constexpr std::uint64_t kDefaultMaxDispatches = 10'000'000ull;
-
-// Diagnostic: locate relocated pointers to the title asset names.  Carried over
-// from the original main.cpp so the desktop profile keeps its probes.
-void scan_title_pointers(psprecomp::Runtime &runtime) {
-    constexpr std::uint32_t kTitleArcString = 0x08C239B0u;
-    constexpr std::uint32_t kTitlePmfString = 0x08C239A6u;
-    constexpr std::uint32_t kTitleTableString = 0x08C23960u;
-    for (std::uint32_t address = 0x08800000u; address < 0x0A000000u; address += 4u) {
-        if (!runtime.memory().contains(address, 4u)) continue;
-        const std::uint32_t value = runtime.memory().load32(address);
-        if (value == kTitleArcString || value == kTitlePmfString ||
-            value == kTitleTableString) {
-            std::cerr << "[tow2-scan] ptr=" << psprecomp::hex32(value)
-                      << " at=" << psprecomp::hex32(address) << "\n";
-        }
-    }
-    constexpr std::uint32_t kStateSlots[] = {
-        0x08D14F2Cu, 0x08D14F54u, 0x08D14F10u, 0x08D03100u};
-    for (const std::uint32_t slot : kStateSlots) {
-        if (!runtime.memory().contains(slot, 4u)) continue;
-        const std::uint32_t value = runtime.memory().load32(slot);
-        std::cerr << "[tow2-state] [" << psprecomp::hex32(slot)
-                  << "]=" << psprecomp::hex32(value);
-        if (value != 0u && runtime.memory().contains(value, 8u)) {
-            std::cerr << " +0=" << psprecomp::hex32(runtime.memory().load32(value))
-                      << " +4=" << psprecomp::hex32(runtime.memory().load32(value + 4u));
-        }
-        std::cerr << "\n";
-    }
-}
 
 } // namespace
 
@@ -95,8 +71,8 @@ int run(const std::filesystem::path &executable,
         }
         runtime.cpu().set_gpr(28, module->gp);
 
-        if (std::getenv("PSPRECOMP_TOW2_SCAN_TITLE_PTR") != nullptr) {
-            scan_title_pointers(runtime);
+        if (tow2::env_present("PSPRECOMP_TOW2_SCAN_TITLE_PTR")) {
+            features::title_screen::scan_title_pointers(runtime);
         }
 
         std::uint64_t image_end = 0u;

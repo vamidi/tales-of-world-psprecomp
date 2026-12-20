@@ -2,6 +2,7 @@
 // lives in tow2_window.cpp; this file only owns the window, its message loop
 // and the keyboard->pad mapping.
 #include "tow2_presenter.hpp"
+#include "tow2_env.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -13,6 +14,12 @@
 #include <vector>
 
 #if defined(_WIN32)
+#ifndef UNICODE
+#define UNICODE
+#endif
+#ifndef _UNICODE
+#define _UNICODE
+#endif
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -164,7 +171,7 @@ void window_thread() {
 } // namespace
 
 bool start() {
-    if (const char *scale = std::getenv("PSPRECOMP_TOW2_SCALE"); scale != nullptr) {
+    if (const char *scale = tow2::env_value("PSPRECOMP_TOW2_SCALE"); scale != nullptr) {
         const int value = std::atoi(scale);
         if (value >= 1 && value <= 8) {
 #if defined(_WIN32)

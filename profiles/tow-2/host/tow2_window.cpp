@@ -1,5 +1,15 @@
+// Platform-neutral framebuffer/present layer for the ToW2 host.
+//
+// Responsibilities:
+//   * convert guest PSP framebuffer formats (8888, 5650, 5551, 4444) into
+//     host 0xAARRGGBB pixels,
+//   * hand frames to the platform presenter (Win32 window / Switch fb),
+//   * pace presentation to ~59.94 Hz (16683 us per frame) unless
+//     PSPRECOMP_TOW2_VSYNC=0,
+//   * debug hooks: PSPRECOMP_TOW2_NO_WINDOW, FRAME_DIAG, FRAME_DUMP* (PPM).
 #include "tow2_window.hpp"
 #include "tow2_presenter.hpp"
+#include "tow2_env.hpp"
 
 #include "psprecomp/common.hpp"
 
@@ -79,7 +89,7 @@ void write_ppm(const std::string &path, const std::vector<std::uint32_t> &frame)
 } // namespace
 
 void window_start() {
-    if (const char *disabled = std::getenv("PSPRECOMP_TOW2_NO_WINDOW");
+    if (const char *disabled = tow2::env_value("PSPRECOMP_TOW2_NO_WINDOW");
         disabled != nullptr && *disabled != '\0') {
         g_enabled.store(false);
         return;
@@ -103,7 +113,7 @@ void window_present(const psprecomp::GuestMemory &memory, std::uint32_t address,
         }
     }
 
-    if (std::getenv("PSPRECOMP_TOW2_FRAME_DIAG") != nullptr) {
+    if (tow2::env_present("PSPRECOMP_TOW2_FRAME_DIAG")) {
         std::uint64_t non_black = 0u;
         std::uint32_t sample = 0u;
         for (const std::uint32_t pixel : frame) {
@@ -118,16 +128,16 @@ void window_present(const psprecomp::GuestMemory &memory, std::uint32_t address,
                   << psprecomp::hex32(sample) << "\n";
     }
 
-    if (const char *dump_path = std::getenv("PSPRECOMP_TOW2_FRAME_DUMP");
+    if (const char *dump_path = tow2::env_value("PSPRECOMP_TOW2_FRAME_DUMP");
         dump_path != nullptr && *dump_path != '\0') {
         static std::uint32_t dump_count = 0u;
         std::uint32_t dump_at = 0u;
-        if (const char *at_text = std::getenv("PSPRECOMP_TOW2_FRAME_DUMP_AT"))
+        if (const char *at_text = tow2::env_value("PSPRECOMP_TOW2_FRAME_DUMP_AT"))
             dump_at = static_cast<std::uint32_t>(std::strtoul(at_text, nullptr, 0));
         std::uint32_t dump_every = 0u;
-        if (const char *every_text = std::getenv("PSPRECOMP_TOW2_FRAME_DUMP_EVERY"))
+        if (const char *every_text = tow2::env_value("PSPRECOMP_TOW2_FRAME_DUMP_EVERY"))
             dump_every = static_cast<std::uint32_t>(std::strtoul(every_text, nullptr, 0));
-        const bool dump_all = std::getenv("PSPRECOMP_TOW2_FRAME_DUMP_ALL") != nullptr;
+        const bool dump_all = tow2::env_present("PSPRECOMP_TOW2_FRAME_DUMP_ALL");
         const bool dump_sequence = dump_every != 0u && dump_count % dump_every == 0u;
         if (dump_all || dump_count == dump_at || dump_sequence) {
             std::string target = dump_path;
@@ -144,8 +154,8 @@ void window_present(const psprecomp::GuestMemory &memory, std::uint32_t address,
 
     if (!g_enabled.load()) return;
     presenter::pump();
-    if (std::getenv("PSPRECOMP_TOW2_VSYNC") == nullptr ||
-        std::strcmp(std::getenv("PSPRECOMP_TOW2_VSYNC"), "0") != 0) {
+    if (!tow2::env_present("PSPRECOMP_TOW2_VSYNC") ||
+        std::strcmp(tow2::env_value("PSPRECOMP_TOW2_VSYNC"), "0") != 0) {
         using clock = std::chrono::steady_clock;
         static clock::time_point next_present = clock::now();
         constexpr auto frame_time = std::chrono::microseconds(16683);

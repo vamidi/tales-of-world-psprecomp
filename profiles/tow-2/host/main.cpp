@@ -1,4 +1,5 @@
 #include "tow2_bootstrap.hpp"
+#include "tow2_env.hpp"
 
 #include <cstdlib>
 #include <exception>
@@ -18,7 +19,7 @@ int main(int argc, char **argv) {
     try {
         max_dispatches = argc > 3
             ? tow2::parse_dispatches(argv[3])
-            : tow2::parse_dispatches(std::getenv("PSPRECOMP_MAX_DISPATCHES"));
+            : tow2::parse_dispatches(tow2::env_value("PSPRECOMP_MAX_DISPATCHES"));
     } catch (const std::exception &e) {
         std::cerr << "Tow2Native error: " << e.what() << "\n";
         return 1;

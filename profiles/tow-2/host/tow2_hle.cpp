@@ -1,4 +1,9 @@
 #include "tow2_hle.h"
+#include "tow2_env.hpp"
+#include "features/tow2_pad_input.hpp"
+#include "features/tow2_intro_movie.hpp"
+#include "features/tow2_title_screen.hpp"
+#include "tow2_isolated_aot.hpp"
 
 #include "tow2_atrac.hpp"
 #include "tow2_atrac_stream.hpp"
@@ -33,6 +38,54 @@
 #include <utility>
 #include <vector>
 
+// ============================================================================
+// ToW2 HLE core
+// ============================================================================
+//
+// This translation unit owns the host-side PSP kernel/OS emulation for the
+// Tales of the World: Radiant Mythology 2 profile:
+//
+//   * the cooperative round-robin scheduler (threads, priorities, delays,
+//     vblank-driven time slices, thread end waiters),
+//   * kernel object tables (semaphores, mutexes, event flags, mailboxes,
+//     callbacks, memory partitions, modules),
+//   * IoFileMgr (guest files under the game root, raw UMD sector reads, EZBIND
+//     archive indexing), ModuleMgr (main EBOOT + libfile.prx), sceLibFont
+//     (guest font contract backed by the host rasterizer),
+//   * the PS2/PSP audio HLE (sceAudio ports, sceSasCore VAG/ADSR mixer,
+//     sceAtrac3plus streaming) on top of the host audio backend,
+//   * display/boot HLE (framebuffer selection, vblank waits, input, GE list
+//     enqueue/sync stubs forwarded to tow2_ge.cpp),
+//   * the remaining game-specific diagnostics and reverse-engineering models
+//     that have not been moved into a feature module yet (character creation
+//     wait/model, field scene/actor models, skit pacing, tracing hooks).
+//
+// Dedicated feature modules live under host/features/:
+//   tow2_title_screen.{hpp,cpp}   title-screen state, reserved thread entries,
+//                                 archive/mount probes, GE draw stub.
+//   tow2_intro_movie.{hpp,cpp}    opening-movie PSMF decode, sceMpeg HLE,
+//                                 ringbuffer/AU model, movie diagnostics.
+//   tow2_pad_input.{hpp,cpp}      deterministic pad/analog scripts and the
+//                                 periodic "press Start to begin" helper.
+// Shared helpers: tow2_env.hpp (getenv_s wrapper), tow2_isolated_aot.*
+// (synchronous isolated guest calls used by probes/models).
+//
+// Naming and diagnostics conventions:
+//   * g_* variables are mutable host state; k* are compile-time constants.
+//   * Every guest address is written in hex with the 0x08.../0x09... PSP user
+//     RAM layout; a comment beside an address says what the game stores there.
+//   * HLE handlers receive the guest arguments in ctx.gpr[4..] and write the
+//     return value to ctx.gpr[2] (v0), matching the MIPS o32 ABI.
+//   * Diagnostic environment variables are read through tow2::env_present /
+//     tow2::env_value; they only gate stderr logging or optional models and
+//     never change behavior unless the name says so.
+//
+// Entry points called from tow2_bootstrap.cpp:
+//   register_hle()        installs all NID handlers and feature HLE.
+//   register_overrides()  replaces selected generated guest functions after
+//                         the generated registry has been installed.
+//   report_threads()      prints the shutdown scheduler/kernel state.
+
 namespace psprecomp {
 // Defined by the renamed libfile.prx corpus.
 void libfile_register_generated_functions(Runtime &runtime);
@@ -41,23 +94,37 @@ void libfile_register_generated_functions(Runtime &runtime);
 namespace tow2 {
 namespace {
 
+// Top of PSP user RAM; thread stacks and kernel contexts grow downward from
+// here while the memory partition arena grows upward.
 constexpr std::uint32_t kUserRamTop = 0x0A000000u;
+// Stack reserved for the module_start boot thread (64 KiB).
 constexpr std::uint32_t kModuleStackSize = 0x10000u;
+// Sentinel `ra` used by HLE-created thread entry points; address 0 is
+// registered as the thread-return trampoline (thread_return_trampoline).
 constexpr std::uint32_t kThreadReturnPc = 0x00000000u;
-constexpr std::uint32_t kTitleCreatorThread = 0x0F000000u;
-constexpr std::uint32_t kTitleStateThread = 0x0F000001u;
-constexpr std::uint32_t kTitleThreadCreator = 0x0F000002u;
-constexpr std::uint32_t kTitleState2Thread = 0x0F000003u;
+// Title-screen thread entry addresses and state live in
+// features/tow2_title_screen.cpp.
 
 // Secondary plain-ELF module: libfile.prx is loaded and executed at a free
 // kernel-area base instead of being HLE-stubbed.
+// libfile.prx is a plain ELF module loaded at 0x08000000 (its 64 KiB stack
+// grows down from 0x08040000). It is executed natively; the HLE wrapper at
+// NID 0xD8E69C7D calls its export at base+0x10 with gp set to g_libfile_gp.
 constexpr std::uint32_t kLibfileBase = 0x08000000u;
 constexpr std::uint32_t kLibfileStackTop = 0x08040000u;
 constexpr std::uint32_t kLibfileStackSize = 0x00020000u;
-std::uint32_t g_libfile_gp = 0;
-std::uint32_t g_libfile_stack_top = 0;
-bool g_libfile_loaded = false;
+std::uint32_t g_libfile_gp = 0;         // guest gp for libfile.prx
+std::uint32_t g_libfile_stack_top = 0;  // current stack top for its calls
+bool g_libfile_loaded = false;          // module_start/relocation done
 
+// PSP thread lifecycle as modeled by the scheduler:
+//   Created  - sceKernelCreateThread done, not started (dormant)
+//   Ready    - runnable in the ready queue
+//   Running  - currently dispatched thread
+//   Delayed  - waiting for scheduler time >= delay_until_us
+//   Waiting  - blocked on a semaphore/event flag/mutex/mbx/thread end
+//   Sleeping - sceKernelSleepThread (woken by sceKernelWakeupThread)
+//   Completed- exited; kept until waiters are served/delete
 enum class ThreadState {
     Created,
     Ready,
@@ -68,52 +135,66 @@ enum class ThreadState {
     Completed,
 };
 
+// One guest PSP thread. `context` is the saved CPU state at its next
+// instruction (or the HLE return context while blocked/waiting).
 struct ThreadRecord {
-    std::string name;
-    std::uint32_t entry{};
-    std::uint32_t priority{};
-    std::uint32_t stack_size{};
-    std::uint32_t attributes{};
-    std::uint32_t stack_top{};
-    std::uint32_t stack_bottom{};
-    std::uint32_t kernel_context{};
+    std::string name;                // thread name passed to CreateThread
+    std::uint32_t entry{};           // thread entry address
+    std::uint32_t priority{};        // PSP priority: lower number runs first
+    std::uint32_t stack_size{};      // requested stack bytes (rounded to 256)
+    std::uint32_t attributes{};      // THREAD_ATTR_* flags
+    std::uint32_t stack_top{};       // highest stack address (exclusive)
+    std::uint32_t stack_bottom{};    // lowest stack address
+    std::uint32_t kernel_context{};  // per-thread kernel context (stack_top-0x100)
     ThreadState state{ThreadState::Created};
-    std::uint32_t exit_status{};
+    std::uint32_t exit_status{};     // value passed to ExitThread/DeleteThread
     psprecomp::AllegrexContext context{};
-    std::uint64_t delay_until_us{};
-    std::uint64_t delay_sequence{};
+    std::uint64_t delay_until_us{};  // wake-up time for Delayed threads
+    std::uint64_t delay_sequence{};  // FIFO tie-breaker among equal deadlines
 };
 
+// A runnable thread in the ready queue. `sequence` preserves round-robin
+// ordering among equal priorities (PSP scheduler runs lowest priority number,
+// oldest queue entry first).
 struct ReadyEntry {
     std::int32_t uid{};
     std::uint64_t sequence{};
 };
 
+// A thread blocked in sceKernelWaitThreadEnd on another thread's uid.
+// `status_pointer` is the optional guest pointer receiving the exit status.
 struct ThreadWaiter {
     std::int32_t uid{};
     std::uint32_t status_pointer{};
     psprecomp::AllegrexContext context{};
 };
 
+// The cooperative scheduler state.
 struct Scheduler {
-    std::unordered_map<std::int32_t, ThreadRecord> threads;
-    std::vector<ReadyEntry> ready;
+    std::unordered_map<std::int32_t, ThreadRecord> threads; // uid -> thread
+    std::vector<ReadyEntry> ready;                          // runnable queue
+    // uid -> threads waiting for that uid to end
     std::unordered_map<std::int32_t, std::vector<ThreadWaiter>> end_waiters;
-    std::int32_t current_uid{0};
-    std::int32_t next_uid{1};
-    std::uint32_t next_stack_top{kUserRamTop - kModuleStackSize};
-    std::uint64_t now_us{0};
-    std::uint64_t next_sequence{1};
+    std::int32_t current_uid{0};   // uid currently executing HLE/guest code
+    std::int32_t next_uid{1};      // next thread uid to hand out
+    std::uint32_t next_stack_top{kUserRamTop - kModuleStackSize}; // stack bump
+    std::uint64_t now_us{0};       // virtual guest time in microseconds
+    std::uint64_t next_sequence{1}; // monotonic sequence for ready/delay order
 };
 
 Scheduler g_scheduler;
 
+// One guest memory allocation from sceKernelAllocPartitionMemory/
+// sceKernelAllocMemoryBlock. The arena grows upward from `next_address`
+// (aligned to 0x100) and must stay below the thread stack region.
 struct PartitionBlock {
     std::string name;
     std::uint32_t address{};
     std::uint32_t size{};
 };
 
+// Guest memory partition table (UIDs start at 0x100; see NID handlers for
+// SysMemUserForUser allocations).
 struct PartitionTable {
     std::int32_t next_uid{0x100};
     std::uint32_t next_address{};
@@ -122,12 +203,16 @@ struct PartitionTable {
 
 PartitionTable g_partitions;
 
+// A thread blocked in sceKernelWaitSema for `count` units of a semaphore.
 struct SemaphoreWaiter {
     std::int32_t uid{};
     std::int32_t count{};
     psprecomp::AllegrexContext context{};
 };
 
+// A PSP counting semaphore. `value` is the current count (0..maximum).
+// Waiters are woken highest-priority-first; the title's SleepSema (uid from
+// the first CreateSema named "SleepSema") is driven by the vblank model.
 struct SemaphoreRecord {
     std::string name;
     std::int32_t value{};
@@ -145,24 +230,28 @@ std::int32_t g_sleep_semaphore_uid = -1;
 std::uint64_t g_next_vblank_us = 16683u;
 // Set by the title mount-thread diagnostic so the sleep-semaphore handshake
 // does not wake user_main before the mount has completed.
-std::int32_t g_mount_thread_uid = -1;
 
+// A guest callback registered through sceKernelCreateCallback (used by
+// sceGeSetCallback and thread exit notifications).
 struct CallbackRecord {
     std::string name;
-    std::uint32_t function{};
-    std::uint32_t argument{};
-    std::int32_t owner_uid{};
+    std::uint32_t function{};  // guest callback address
+    std::uint32_t argument{};  // guest argument passed as a1
+    std::int32_t owner_uid{};  // creating thread uid
 };
 
 std::unordered_map<std::int32_t, CallbackRecord> g_callbacks;
 std::int32_t g_next_callback_uid = 0x300;
 
+// A thread blocked in sceKernelLockMutex.
 struct MutexWaiter {
     std::int32_t uid{};
     std::int32_t count{};
     psprecomp::AllegrexContext context{};
 };
 
+// A recursive PSP mutex: `owner` is the owning thread uid (-1 when free),
+// `count` is the recursion depth, `waiters` are blocked lock requests.
 struct MutexRecord {
     std::string name;
     std::int32_t owner{-1};
@@ -173,6 +262,9 @@ struct MutexRecord {
 std::unordered_map<std::int32_t, MutexRecord> g_mutexes;
 std::int32_t g_next_mutex_uid = 0x400;
 
+// A thread blocked waiting on an event flag pattern. `mode` carries the PSP
+// wait flags: bit0 AND (else OR), bit4 CLEARALL, bit5 CLEAR (clear matched
+// bits on wake). `output_pointer` receives the resulting pattern word.
 struct EventFlagWaiter {
     std::int32_t uid{};
     std::uint32_t bits{};
@@ -181,6 +273,9 @@ struct EventFlagWaiter {
     psprecomp::AllegrexContext context{};
 };
 
+// A named PSP event flag. `pattern` is the current 32-bit bit set; game code
+// signals them by name in models (e.g. "cOnMediaStream", "cSoundMusic",
+// "control_waitFlag").
 struct EventFlagRecord {
     std::string name;
     std::uint32_t pattern{};
@@ -190,12 +285,14 @@ struct EventFlagRecord {
 std::unordered_map<std::int32_t, EventFlagRecord> g_event_flags;
 std::int32_t g_next_event_flag_uid = 0x500;
 
+// A thread blocked in sceKernelReceiveMbx.
 struct MbxWaiter {
     std::int32_t uid{};
     std::uint32_t output_pointer{};
     psprecomp::AllegrexContext context{};
 };
 
+// A PSP message mailbox: FIFO of 32-bit message values.
 struct MbxRecord {
     std::string name;
     std::deque<std::uint32_t> messages;
@@ -205,14 +302,18 @@ struct MbxRecord {
 std::unordered_map<std::int32_t, MbxRecord> g_mbxs;
 std::int32_t g_next_mbx_uid = 0x600;
 
+// Open guest file descriptor backed by a host ifstream.
+//   device - true for the raw UMD block device "disc0:" (reads count 2048-byte
+//            sectors and are served from the ISO image, see umd_image_path)
+//   async_result - completion value returned by sceIoWaitAsyncCB/poll
 struct FileHandle {
     std::ifstream stream;
-    std::uint64_t size{};
-    std::uint64_t position{};
-    std::string psp_path;
+    std::uint64_t size{};      // file size in bytes (from host filesystem)
+    std::uint64_t position{};  // current read/write offset
+    std::string psp_path;      // PSP path used to open (diagnostics/ezbind)
     std::int64_t async_result{0};
-    bool writable{};
-    bool device{};
+    bool writable{};           // O_WRONLY/O_RDWR open
+    bool device{};             // raw disc0: sector device
 };
 
 std::unordered_map<std::int32_t, FileHandle> g_files;
@@ -224,14 +325,17 @@ std::uint64_t g_lseek_diag_count = 0;
 // entries without re-running the guest container parser.
 std::unordered_map<std::string, tow2::EzbindArchive> g_ezbind_archives;
 
+// Open directory handle for sceIoDopen/Dread/Dclose.
 struct DirHandle {
     std::vector<std::filesystem::directory_entry> entries;
-    std::size_t next{};
+    std::size_t next{}; // next entry index to return
 };
 
 std::unordered_map<std::int32_t, DirHandle> g_dirs;
 std::int32_t g_next_dir_fd = 0x100;
 
+// A guest PRX/module registered through ModuleMgrForUser. Only the path is
+// tracked; the main EBOOT and libfile.prx are the modules executed natively.
 struct LoadedModule {
     std::string path;
 };
@@ -254,13 +358,18 @@ std::int32_t g_savedata_status = 0;
 std::int32_t g_osk_status = 0;
 std::uint32_t g_osk_params = 0u;
 
+// sceAudio hardware output channels (8 channels as on PSP firmware):
+// reserved flag = sceAudioChReserve called, samples = buffer length used by
+// channel output calls, format 0=mono/1=stereo, volumes stored in 0..0x8000.
 std::array<bool, 8> g_audio_channel_reserved{};
 std::array<std::uint32_t, 8> g_audio_channel_samples{};
 std::array<std::uint32_t, 8> g_audio_channel_format{};   // 0 = mono, 1 = stereo
 std::array<std::uint32_t, 8> g_audio_channel_volume_l{};
 std::array<std::uint32_t, 8> g_audio_channel_volume_r{};
-std::uint32_t g_audio_rate = 44100u;
-bool g_audio_started = false;
+std::uint32_t g_audio_rate = 44100u; // output sample rate (sceAudioSetFrequency)
+bool g_audio_started = false;         // host audio backend start() attempted
+// SAS output history diagnostics: last output address (guest buffer), whether
+// the guest has supplied output buffers, and a small ring of past outputs.
 std::uint32_t g_sas_last_output = 0u;
 bool g_sas_guest_outputs = false;
 std::array<std::uint32_t, 8> g_sas_output_history{};
@@ -269,18 +378,23 @@ std::size_t g_sas_output_history_index = 0u;
 constexpr std::uint32_t kSasEnvelopeMax = 0x40000000u;
 constexpr std::uint32_t kSasVolumeMax = 0x1000u;
 
+// One sceSasCore voice (32 voices per core). The host decodes VAG PS-ADPCM
+// into `samples` on SetVoice and runs the ADSR envelope state machine per
+// audio sample; the guest only sees handles/parameters and the resulting PCM.
 struct SasVoice {
-    std::uint32_t vag_addr{};
-    std::uint32_t vag_size{};
-    bool loop{};
-    bool keyed{};
-    bool releasing{};
-    bool paused{};
-    bool configured{};
-    bool noise{};
-    int pitch{0x1000};
+    std::uint32_t vag_addr{};      // guest VAG/PS-ADPCM sample address
+    std::uint32_t vag_size{};      // guest sample buffer size in bytes
+    bool loop{};                   // VAG loop flag (block flag 0x07/0x06)
+    bool keyed{};                  // voice currently playing (key-on)
+    bool releasing{};              // key-off release phase active
+    bool paused{};                 // sceSasSetPause state
+    bool configured{};             // ADSR/envelope parameters were set
+    bool noise{};                  // noise generator enabled (SetNoise)
+    int pitch{0x1000};             // 0x1000 = 1.0x sample rate
     int volume_l{static_cast<int>(kSasVolumeMax)};
     int volume_r{static_cast<int>(kSasVolumeMax)};
+    // Envelope rates are in the game's 30-bit fixed-step form. Types are
+    // 0 linear+, 1 linear-, 2 bent, 3 exp-, 4 exp+, 5 direct.
     std::uint32_t attack_rate{0x40000000u};
     std::uint32_t decay_rate{0x40000000u};
     std::uint32_t sustain_rate{0u};
@@ -290,26 +404,27 @@ struct SasVoice {
     std::uint32_t sustain_type{1u};
     std::uint32_t release_type{1u};
     std::uint32_t sustain_level{kSasEnvelopeMax};
-    int noise_clock{};
-    std::uint32_t lfsr{0x1234567u};
-    double envelope{0.0};
+    int noise_clock{};             // noise frequency selector (0..0x3F)
+    std::uint32_t lfsr{0x1234567u}; // noise LFSR state
+    double envelope{0.0};          // current envelope level (0..0x40000000)
     int envelope_state{}; // 0 off, 1 attack, 2 decay, 3 sustain, 4 release
-    int warmup{};
-    std::vector<std::int16_t> samples;
-    std::size_t loop_start{};
-    std::size_t loop_end{};
-    double position{0.0};
+    int warmup{};                  // pitch-scaled silence samples after key-on
+    std::vector<std::int16_t> samples; // decoded mono samples (host copy)
+    std::size_t loop_start{};      // decoded loop start sample index
+    std::size_t loop_end{};        // decoded loop end sample index (exclusive)
+    double position{0.0};          // fractional sample cursor
 };
 
+// One sceSasCore instance (the game creates one core and programs voices).
 struct SasState {
-    std::uint32_t core{};
-    std::int32_t grain{256};
-    std::int32_t max_voices{32};
+    std::uint32_t core{};        // guest SAS core object handle
+    std::int32_t grain{256};     // grain size configured by sceSasInit
+    std::int32_t max_voices{32}; // voice count (PSP max 32)
     std::int32_t output_mode{0}; // 0 = stereo interleaved, 1 = 4 planar
     std::int32_t sample_rate{44100};
-    std::uint32_t voice_mask{};
-    std::uint32_t end_mask{};
-    std::uint32_t pause_mask{};
+    std::uint32_t voice_mask{};  // bit N = voice N keyed/on
+    std::uint32_t end_mask{};    // bit N = voice N finished (end flag)
+    std::uint32_t pause_mask{};  // bit N = voice N paused
     std::array<SasVoice, 32> voices{};
 };
 SasState g_sas;
@@ -323,7 +438,7 @@ std::int32_t g_next_atrac_id = 0;
 
 bool audio_disabled() {
     static const bool disabled =
-        std::getenv("PSPRECOMP_TOW2_AUDIO_DISABLE") != nullptr;
+        tow2::env_present("PSPRECOMP_TOW2_AUDIO_DISABLE");
     return disabled;
 }
 
@@ -343,7 +458,7 @@ void ensure_audio_started() {
 // stretch the guest's delay so other threads run and the device catches up.
 std::uint32_t max_audio_delay_us() {
     static const std::uint32_t value = [] {
-        const char *text = std::getenv("PSPRECOMP_TOW2_AUDIO_MAX_DELAY_US");
+        const char *text = tow2::env_value("PSPRECOMP_TOW2_AUDIO_MAX_DELAY_US");
         if (text == nullptr || *text == '\0') return 250000u;
         return static_cast<std::uint32_t>(std::strtoul(text, nullptr, 0));
     }();
@@ -393,7 +508,7 @@ bool decode_vag_sample(const psprecomp::GuestMemory &memory, std::uint32_t addre
     if (!memory.contains(address, bytes)) return false;
     const std::uint8_t *base = memory.raw_pointer(address, bytes);
     if (base == nullptr) return false;
-    if (const char *dump_path = std::getenv("PSPRECOMP_TOW2_SAS_DUMP");
+    if (const char *dump_path = tow2::env_value("PSPRECOMP_TOW2_SAS_DUMP");
         dump_path != nullptr && *dump_path != '\0') {
         static int dump_index = 0;
         if (dump_index < 4) {
@@ -631,63 +746,28 @@ void sas_advance_envelope(SasVoice &voice) {
     }
 }
 
-struct MpegState {
-    std::uint32_t address{};
-    std::uint32_t work{};
-    std::uint32_t ringbuffer{};
-    std::uint32_t frame_width{};
-    std::uint32_t stream_offset{};
-    std::uint32_t stream_size{};
-    std::uint32_t video_frames{};
-    std::uint32_t last_status{};
-    std::uint32_t pixel_mode{3u};
-    std::uint32_t es_buffer{};
-};
-
-std::unordered_map<std::uint32_t, MpegState> g_mpeg_states;
-std::unique_ptr<tow2::MpegPlayer> g_mpeg_player;
-std::unique_ptr<tow2::AtracPlayer> g_atrac_player;
-std::vector<std::uint8_t> g_mpeg_frame;
-bool g_mpeg_video_eof = false;
-std::string g_pmf_host_path;
-std::uint32_t g_pmf_packet_count = 0u;
-std::uint32_t g_movie_fp = 0u;
-std::uint32_t g_movie_vcount = 0u;
-std::uint32_t g_movie_counter_18 = 0u;
-std::uint32_t g_movie_counter_1c = 0u;
-std::uint32_t g_movie_counter_30 = 0u;
-std::uint32_t g_movie_counter_34 = 0u;
-std::uint32_t g_title_object = 0u;
-bool g_movie_done = false;
-psprecomp::GuestMemory *g_mpeg_memory = nullptr;
-
 bool thread_diag() {
-    static const bool enabled = std::getenv("PSPRECOMP_THREAD_DIAG") != nullptr;
+    static const bool enabled = tow2::env_present("PSPRECOMP_THREAD_DIAG");
     return enabled;
 }
 
 bool partition_diag() {
-    static const bool enabled = std::getenv("PSPRECOMP_PARTITION_DIAG") != nullptr;
+    static const bool enabled = tow2::env_present("PSPRECOMP_PARTITION_DIAG");
     return enabled;
 }
 
 bool file_diag() {
-    static const bool enabled = std::getenv("PSPRECOMP_FILE_DIAG") != nullptr;
+    static const bool enabled = tow2::env_present("PSPRECOMP_FILE_DIAG");
     return enabled;
 }
 
 bool module_diag() {
-    static const bool enabled = std::getenv("PSPRECOMP_MODULE_DIAG") != nullptr;
-    return enabled;
-}
-
-bool mpeg_diag() {
-    static const bool enabled = std::getenv("PSPRECOMP_TOW2_MPEG_DIAG") != nullptr;
+    static const bool enabled = tow2::env_present("PSPRECOMP_MODULE_DIAG");
     return enabled;
 }
 
 bool sound_diag() {
-    static const bool enabled = std::getenv("PSPRECOMP_TOW2_SOUND_DIAG") != nullptr;
+    static const bool enabled = tow2::env_present("PSPRECOMP_TOW2_SOUND_DIAG");
     return enabled;
 }
 
@@ -826,19 +906,6 @@ void thread_return_trampoline(psprecomp::Runtime &runtime, psprecomp::AllegrexCo
     complete_current_thread(runtime, ctx);
 }
 
-void title_creator_thread_entry(psprecomp::Runtime &runtime,
-                                psprecomp::AllegrexContext &ctx) {
-    const std::uint32_t scene =
-        runtime.memory().contains(0x08D14F2Cu, 4u)
-            ? runtime.memory().load32(0x08D14F2Cu) : g_title_object;
-    ctx.gpr[4] = scene;
-    ctx.gpr[5] = 0u;
-    ctx.gpr[6] = 0u;
-    ctx.gpr[7] = 0u;
-    ctx.gpr[31] = kThreadReturnPc;
-    ctx.pc = 0x0896FEC4u;
-}
-
 std::uint32_t g_scene_watch_address = 0u;
 std::uint32_t g_scene_watch_value = 0xFFFFFFFFu;
 // Actual `this` passed to the scene registration method 0x0881C224.
@@ -849,23 +916,20 @@ int g_drive_container_countdown = -1;
 std::uint32_t g_watched_container = 0u;
 std::uint32_t g_last_container_state = 0xFFFFFFFFu;
 std::uint32_t g_state_prev_pc = 0u;
-// Guest buffer that holds the raw title.arc image (EZBIND), captured from the
-// sector-addressed UMD read.
-std::uint32_t g_title_arc_buffer = 0u;
-std::uint32_t g_title_arc_bytes = 0u;
 std::uint64_t g_present_count = 0u;
-// Set when the raw multi-megabyte charmake archive read has completed.
+// Character-creation feature state (still in the HLE core for now):
+// g_charmake_archive_loaded is set when the guest's raw charmake archive read
+// (>= 2 MB sector read) finishes; charmake_wait_pump uses it to clear the
+// loading bit at wait_object+3168 so setup continues.
 bool g_charmake_archive_loaded = false;
-// The 25520-byte character object allocated by the charmake confirm.
+// The 25520-byte character object allocated by the charmake confirm
+// (captured in character_alloc_trace); the field actor model attaches it as
+// the movement actor for the player.
 std::uint32_t g_character_object = 0u;
 
 constexpr std::uint32_t kIsolatedReturnSentinel = 0xDEADBEEFu;
 void inspect_ezbind_archive(const std::filesystem::path &host_path,
                             const std::string &psp_path);
-bool run_isolated_aot(psprecomp::Runtime &runtime,
-                      psprecomp::AllegrexContext &ctx, std::uint32_t entry,
-                      std::uint32_t return_sentinel, int max_steps,
-                      const char *tag);
 void field_scenario_model(psprecomp::Runtime &runtime,
                           psprecomp::AllegrexContext &ctx);
 void field_actor_append_model(psprecomp::Runtime &runtime,
@@ -876,7 +940,7 @@ void scene_caller_hook(psprecomp::Runtime &runtime,
                        std::int32_t thread_uid) {
     static const std::vector<std::uint32_t> trace_pcs = [] {
         std::vector<std::uint32_t> targets;
-        const char *text = std::getenv("PSPRECOMP_TOW2_TRACE_PCS");
+        const char *text = tow2::env_value("PSPRECOMP_TOW2_TRACE_PCS");
         if (text == nullptr || *text == '\0') return targets;
         const char *cursor = text;
         while (*cursor != '\0') {
@@ -892,7 +956,7 @@ void scene_caller_hook(psprecomp::Runtime &runtime,
         return targets;
     }();
     static const std::uint64_t trace_pcs_from_us = [] {
-        if (const char *text = std::getenv("PSPRECOMP_TOW2_TRACE_PCS_FROM_US"))
+        if (const char *text = tow2::env_value("PSPRECOMP_TOW2_TRACE_PCS_FROM_US"))
             return static_cast<std::uint64_t>(std::strtoull(text, nullptr, 0));
         return std::uint64_t{0u};
     }();
@@ -919,7 +983,7 @@ void scene_caller_hook(psprecomp::Runtime &runtime,
     }
     static const std::vector<std::uint32_t> trace_ras = [] {
         std::vector<std::uint32_t> targets;
-        const char *text = std::getenv("PSPRECOMP_TOW2_TRACE_RA");
+        const char *text = tow2::env_value("PSPRECOMP_TOW2_TRACE_RA");
         if (text == nullptr || *text == '\0') return targets;
         const char *cursor = text;
         while (*cursor != '\0') {
@@ -957,7 +1021,7 @@ void scene_caller_hook(psprecomp::Runtime &runtime,
     //   PSPRECOMP_TOW2_TRACE_A0="0x08DA0880,0x09FA1100"
     static const std::vector<std::uint32_t> trace_a0s = [] {
         std::vector<std::uint32_t> targets;
-        const char *text = std::getenv("PSPRECOMP_TOW2_TRACE_A0");
+        const char *text = tow2::env_value("PSPRECOMP_TOW2_TRACE_A0");
         if (text == nullptr || *text == '\0') return targets;
         const char *cursor = text;
         while (*cursor != '\0') {
@@ -1017,19 +1081,19 @@ void scene_caller_hook(psprecomp::Runtime &runtime,
         }
     }
     static const int trace_uid = [] {
-        const char *text = std::getenv("PSPRECOMP_TOW2_TRACE_UID");
+        const char *text = tow2::env_value("PSPRECOMP_TOW2_TRACE_UID");
         if (text == nullptr || *text == '\0') return -1;
         return std::atoi(text);
     }();
     static const std::uint64_t trace_uid_from_us = [] {
-        const char *text = std::getenv("PSPRECOMP_TOW2_TRACE_UID");
+        const char *text = tow2::env_value("PSPRECOMP_TOW2_TRACE_UID");
         if (text == nullptr) return std::uint64_t{0u};
         const char *colon = std::strchr(text, ':');
         if (colon == nullptr) return std::uint64_t{0u};
         return static_cast<std::uint64_t>(std::strtoull(colon + 1, nullptr, 0));
     }();
     static const std::uint64_t trace_uid_count = [] {
-        const char *text = std::getenv("PSPRECOMP_TOW2_TRACE_UID");
+        const char *text = tow2::env_value("PSPRECOMP_TOW2_TRACE_UID");
         if (text == nullptr) return std::uint64_t{0u};
         const char *first = std::strchr(text, ':');
         if (first == nullptr) return std::uint64_t{0u};
@@ -1056,7 +1120,7 @@ void scene_caller_hook(psprecomp::Runtime &runtime,
         }
     }
     static const bool scene_trace =
-        std::getenv("PSPRECOMP_TOW2_SCENE_TRACE") != nullptr;
+        tow2::env_present("PSPRECOMP_TOW2_SCENE_TRACE");
     if (scene_trace) {
         const bool interesting =
             dispatch_pc == 0x088206A0u ||   // movie scene entry
@@ -1149,8 +1213,8 @@ void scene_caller_hook(psprecomp::Runtime &runtime,
                 const std::uint32_t manager = ctx.gpr[4];
                 std::cerr << "[tow2-mount] manager=" << psprecomp::hex32(manager)
                           << " guest_buffer="
-                          << psprecomp::hex32(g_title_arc_buffer)
-                          << " bytes=" << g_title_arc_bytes << "\n";
+                          << psprecomp::hex32(features::title_screen::title_archive_buffer())
+                          << " bytes=" << features::title_screen::title_archive_bytes() << "\n";
                 if (manager != 0u &&
                     runtime.memory().contains(manager + 16u, 8u)) {
                     std::uint32_t node = runtime.memory().load32(manager + 16u);
@@ -1191,7 +1255,7 @@ void scene_caller_hook(psprecomp::Runtime &runtime,
             const std::uint32_t manager = ctx.gpr[4];
             std::cerr << "[tow2-arc] manager=" << psprecomp::hex32(manager)
                       << " guest_buffer="
-                      << psprecomp::hex32(g_title_arc_buffer) << "\n";
+                      << psprecomp::hex32(features::title_screen::title_archive_buffer()) << "\n";
             if (manager != 0u &&
                 runtime.memory().contains(manager + 16u, 8u)) {
                 std::uint32_t node = runtime.memory().load32(manager + 16u);
@@ -1252,7 +1316,7 @@ void scene_caller_hook(psprecomp::Runtime &runtime,
                       << " uid=" << thread_uid << "\n";
         }
     }
-    if (std::getenv("PSPRECOMP_TOW2_DRIVE_CONTAINER") != nullptr) {
+    if (tow2::env_present("PSPRECOMP_TOW2_DRIVE_CONTAINER")) {
         if (g_drive_container_countdown > 0) {
             --g_drive_container_countdown;
         } else if (g_drive_container_countdown == 0) {
@@ -1275,8 +1339,8 @@ void scene_caller_hook(psprecomp::Runtime &runtime,
                                        g_watched_container + 1228u)
                                  : 0u)
                       << "\n";
-            if (std::getenv("PSPRECOMP_TOW2_RESOLVE") != nullptr) {
-                const char *query = std::getenv("PSPRECOMP_TOW2_RESOLVE");
+            if (tow2::env_present("PSPRECOMP_TOW2_RESOLVE")) {
+                const char *query = tow2::env_value("PSPRECOMP_TOW2_RESOLVE");
                 std::uint32_t text = 0x08C24000u;
                 bool ok = runtime.memory().contains(text, 128u);
                 if (ok) {
@@ -1356,7 +1420,7 @@ void scene_caller_hook(psprecomp::Runtime &runtime,
                     std::cerr << "\n";
                 }
             }
-            if (std::getenv("PSPRECOMP_TOW2_VFS_CHECK") != nullptr) {
+            if (tow2::env_present("PSPRECOMP_TOW2_VFS_CHECK")) {
                 psprecomp::AllegrexContext manager_ctx = ctx;
                 manager_ctx.set_gpr(4, 0u);
                 manager_ctx.set_gpr(29, ctx.gpr[29] - 0x1000u);
@@ -1497,7 +1561,7 @@ void scene_caller_hook(psprecomp::Runtime &runtime,
             }
         }
     }
-    if (std::getenv("PSPRECOMP_TOW2_STATE_WATCH") != nullptr &&
+    if (tow2::env_present("PSPRECOMP_TOW2_STATE_WATCH") &&
         g_watched_container != 0u &&
         runtime.memory().contains(g_watched_container + 1228u, 8u)) {
         const std::uint32_t state =
@@ -1519,7 +1583,7 @@ void scene_watch_hook(psprecomp::Runtime &runtime,
                       std::int32_t thread_uid) {
     static const std::vector<std::uint32_t> trace_ret = [] {
         std::vector<std::uint32_t> targets;
-        const char *text = std::getenv("PSPRECOMP_TOW2_TRACE_RET");
+        const char *text = tow2::env_value("PSPRECOMP_TOW2_TRACE_RET");
         if (text == nullptr || *text == '\0') return targets;
         const char *cursor = text;
         while (*cursor != '\0') {
@@ -1535,7 +1599,7 @@ void scene_watch_hook(psprecomp::Runtime &runtime,
         return targets;
     }();
     static const std::uint64_t trace_ret_from_us = [] {
-        if (const char *text = std::getenv("PSPRECOMP_TOW2_TRACE_RET_FROM_US"))
+        if (const char *text = tow2::env_value("PSPRECOMP_TOW2_TRACE_RET_FROM_US"))
             return static_cast<std::uint64_t>(std::strtoull(text, nullptr, 0));
         return std::uint64_t{0u};
     }();
@@ -1583,7 +1647,7 @@ void chained_call_pre_hook(psprecomp::Runtime &,
                            std::uint32_t native_depth) {
     static const std::vector<std::uint32_t> trace_pcs = [] {
         std::vector<std::uint32_t> targets;
-        const char *text = std::getenv("PSPRECOMP_TOW2_TRACE_PCS");
+        const char *text = tow2::env_value("PSPRECOMP_TOW2_TRACE_PCS");
         if (text == nullptr || *text == '\0') return targets;
         const char *cursor = text;
         while (*cursor != '\0') {
@@ -1599,12 +1663,12 @@ void chained_call_pre_hook(psprecomp::Runtime &,
         return targets;
     }();
     static const std::uint32_t chain_from_start = [] {
-        const char *text = std::getenv("PSPRECOMP_TOW2_TRACE_CHAIN_FROM");
+        const char *text = tow2::env_value("PSPRECOMP_TOW2_TRACE_CHAIN_FROM");
         if (text == nullptr || *text == '\0') return 0u;
         return static_cast<std::uint32_t>(std::strtoul(text, nullptr, 0));
     }();
     static const std::uint32_t chain_from_end = [] {
-        const char *text = std::getenv("PSPRECOMP_TOW2_TRACE_CHAIN_FROM");
+        const char *text = tow2::env_value("PSPRECOMP_TOW2_TRACE_CHAIN_FROM");
         if (text == nullptr) return 0u;
         const char *colon = std::strchr(text, ':');
         if (colon == nullptr) return 0u;
@@ -1649,7 +1713,7 @@ void chained_call_return_hook(psprecomp::Runtime &,
                               std::uint32_t native_depth) {
     static const std::vector<std::uint32_t> trace_ret = [] {
         std::vector<std::uint32_t> targets;
-        const char *text = std::getenv("PSPRECOMP_TOW2_TRACE_RET");
+        const char *text = tow2::env_value("PSPRECOMP_TOW2_TRACE_RET");
         if (text == nullptr || *text == '\0') return targets;
         const char *cursor = text;
         while (*cursor != '\0') {
@@ -1665,7 +1729,7 @@ void chained_call_return_hook(psprecomp::Runtime &,
         return targets;
     }();
     static const std::uint64_t from_us = [] {
-        if (const char *text = std::getenv("PSPRECOMP_TOW2_TRACE_RET_FROM_US"))
+        if (const char *text = tow2::env_value("PSPRECOMP_TOW2_TRACE_RET_FROM_US"))
             return static_cast<std::uint64_t>(std::strtoull(text, nullptr, 0));
         return std::uint64_t{0u};
     }();
@@ -1683,53 +1747,6 @@ void chained_call_return_hook(psprecomp::Runtime &,
         break;
     }
 }
-
-void log_scene_state(psprecomp::Runtime &runtime, const char *tag) {
-    const std::uint32_t scene =
-        runtime.memory().contains(0x08D14F2Cu, 4u)
-            ? runtime.memory().load32(0x08D14F2Cu) : 0u;
-    std::uint32_t id = 0xFFFFFFFFu;
-    if (scene != 0u && runtime.memory().contains(scene + 4u, 2u)) {
-        id = runtime.memory().load16(scene + 4u);
-    }
-    std::cerr << "[tow2-title] " << tag << " scene="
-              << psprecomp::hex32(scene)
-              << " id=" << psprecomp::hex32(id) << "\n";
-}
-
-void title_state_thread_entry(psprecomp::Runtime &runtime,
-                              psprecomp::AllegrexContext &ctx) {
-    const std::uint32_t manager =
-        runtime.memory().contains(0x08D14F54u, 4u)
-            ? runtime.memory().load32(0x08D14F54u) : 0u;
-    std::cerr << "[tow2-title] state manager=" << psprecomp::hex32(manager) << "\n";
-    ctx.gpr[4] = manager;
-    ctx.gpr[5] = 0u;
-    ctx.gpr[31] = kThreadReturnPc;
-    ctx.pc = 0x08813874u;
-}
-
-void title_thread_creator_entry(psprecomp::Runtime &,
-                                psprecomp::AllegrexContext &ctx) {
-    std::cerr << "[tow2-title] direct title creator object="
-              << psprecomp::hex32(g_title_object) << "\n";
-    ctx.gpr[4] = g_title_object;
-    ctx.gpr[5] = 5u;
-    ctx.gpr[31] = kThreadReturnPc;
-    ctx.pc = 0x08A4B168u;
-}
-
-void title_state2_thread_entry(psprecomp::Runtime &runtime,
-                               psprecomp::AllegrexContext &ctx) {
-    log_scene_state(runtime, "state2");
-    std::cerr << "[tow2-title] state2 mode=1\n";
-    ctx.gpr[4] = 0u;
-    ctx.gpr[5] = 1u;
-    ctx.gpr[31] = kThreadReturnPc;
-    ctx.pc = 0x08813F00u;
-}
-
-
 
 // GE finish callback registered through sceGeSetCallback. The guest render
 // loop arms one and then sleeps waiting for the signal, so a sync must invoke
@@ -1759,7 +1776,7 @@ void fire_ge_callback(psprecomp::Runtime &runtime,
                   << " arg=" << psprecomp::hex32(g_ge_callback_arg)
                   << " pc=" << psprecomp::hex32(callback_ctx.pc) << "\n";
     }
-    if (std::getenv("PSPRECOMP_TOW2_GE_CB_DIAG") != nullptr &&
+    if (tow2::env_present("PSPRECOMP_TOW2_GE_CB_DIAG") &&
         g_scheduler.now_us >= 10000000u) {
         std::uint32_t flag = 0u;
         if (runtime.memory().contains(0x09FA3DF0u, 4u))
@@ -1787,7 +1804,7 @@ void dump_tow2_ge_list(psprecomp::Runtime &rt, std::uint32_t address,
     static std::uint64_t total_prims = 0u;
     ++total_lists;
     if (address == 0u) return;
-    if (std::getenv("PSPRECOMP_TOW2_GE_DUMP") == nullptr && total_lists != 1u) {
+    if (!tow2::env_present("PSPRECOMP_TOW2_GE_DUMP") && total_lists != 1u) {
         return;
     }
 
@@ -1810,7 +1827,7 @@ void dump_tow2_ge_list(psprecomp::Runtime &rt, std::uint32_t address,
     total_words += count;
     total_prims += prims;
 
-    if (std::getenv("PSPRECOMP_TOW2_GE_DUMP") == nullptr) {
+    if (!tow2::env_present("PSPRECOMP_TOW2_GE_DUMP")) {
         std::cerr << "[tow2-gelist] first " << kind
                   << " list=" << psprecomp::hex32(address)
                   << " words=" << count << " prims=" << prims
@@ -1866,16 +1883,6 @@ void dump_tow2_ge_list(psprecomp::Runtime &rt, std::uint32_t address,
     std::cerr << "\n";
 }
 
-void ge_draw_stub(psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
-    static bool logged = false;
-    if (!logged) {
-        logged = true;
-        std::cerr << "[tow2-ge] stubbing guest draw with null GE context\n";
-    }
-    ctx.set_gpr(2, 0u);
-    ctx.pc = ctx.gpr[31];
-}
-
 void signal_sleep_semaphore_for_vblank() {
     if (g_sleep_semaphore_uid < 0) return;
     const auto semaphore = g_semaphores.find(g_sleep_semaphore_uid);
@@ -1885,8 +1892,8 @@ void signal_sleep_semaphore_for_vblank() {
     // title mount thread (priority 17) and re-entered it out of order.
     std::size_t best = 0;
     int best_priority = std::numeric_limits<int>::max();
-    const bool hold_main = g_mount_thread_uid >= 0 &&
-        std::getenv("PSPRECOMP_TOW2_HOLD_MAIN_SEMA") != nullptr;
+    const bool hold_main = features::title_screen::mount_thread_uid() >= 0 &&
+        tow2::env_present("PSPRECOMP_TOW2_HOLD_MAIN_SEMA");
     for (std::size_t i = 0; i < semaphore->second.waiters.size(); ++i) {
         const auto thread =
             g_scheduler.threads.find(semaphore->second.waiters[i].uid);
@@ -1916,7 +1923,7 @@ void starvation_preempt(psprecomp::Runtime &runtime, psprecomp::AllegrexContext 
     // Approximate execution-driven time and model the vblank/timer signal the
     // title's SleepSema wait depends on.
     static const bool vblank_sema =
-        std::getenv("PSPRECOMP_TOW2_NO_VBLANK_SEMA") == nullptr;
+        !tow2::env_present("PSPRECOMP_TOW2_NO_VBLANK_SEMA");
     if (vblank_sema) {
         g_scheduler.now_us += 5000u;
         if (g_scheduler.now_us >= g_next_vblank_us) {
@@ -2149,72 +2156,6 @@ void wait_thread_end(psprecomp::Runtime &runtime, psprecomp::AllegrexContext &ct
     }
 }
 
-bool run_isolated_aot(psprecomp::Runtime &runtime,
-                      psprecomp::AllegrexContext &ctx, std::uint32_t entry,
-                      std::uint32_t return_sentinel, int max_steps,
-                      const char *tag) {
-    ctx.pc = entry;
-    ctx.set_gpr(31, return_sentinel);
-
-    std::array<std::uint32_t, 12> recent{};
-    std::size_t recent_count = 0;
-    auto record = [&](std::uint32_t pc) {
-        recent[recent_count % recent.size()] = pc;
-        ++recent_count;
-    };
-    auto dump_recent = [&]() {
-        const std::size_t shown = std::min<std::size_t>(recent_count, recent.size());
-        std::cerr << "[tow2-iso] " << tag << " recent:";
-        for (std::size_t i = 0; i < shown; ++i) {
-            const std::size_t index =
-                (recent_count - shown + i) % recent.size();
-            std::cerr << " " << psprecomp::hex32(recent[index]);
-        }
-        std::cerr << "\n[tow2-iso] " << tag << " regs: a0="
-                  << psprecomp::hex32(ctx.gpr[4]) << " a1="
-                  << psprecomp::hex32(ctx.gpr[5]) << " a2="
-                  << psprecomp::hex32(ctx.gpr[6]) << " a3="
-                  << psprecomp::hex32(ctx.gpr[7]) << " sp="
-                  << psprecomp::hex32(ctx.gpr[29]) << " ra="
-                  << psprecomp::hex32(ctx.gpr[31]) << "\n";
-    };
-
-    for (int step = 0; step < max_steps; ++step) {
-        if (ctx.pc == return_sentinel) return true;
-        record(ctx.pc);
-        bool stepped = false;
-        try {
-            stepped = runtime.invoke_isolated_aot(ctx.pc, ctx);
-        } catch (const std::exception &error) {
-            std::cerr << "[tow2-iso] " << tag << " fault at pc="
-                      << psprecomp::hex32(ctx.pc)
-                      << " step=" << step
-                      << " a0=" << psprecomp::hex32(ctx.gpr[4])
-                      << " a1=" << psprecomp::hex32(ctx.gpr[5])
-                      << " a2=" << psprecomp::hex32(ctx.gpr[6])
-                      << " a3=" << psprecomp::hex32(ctx.gpr[7])
-                      << " sp=" << psprecomp::hex32(ctx.gpr[29])
-                      << " ra=" << psprecomp::hex32(ctx.gpr[31])
-                      << " : " << error.what() << "\n";
-            dump_recent();
-            throw;
-        }
-        if (!stepped) {
-            std::cerr << "[tow2-iso] " << tag
-                      << " unresolved pc=" << psprecomp::hex32(ctx.pc)
-                      << " step=" << step
-                      << " registered="
-                      << (runtime.has_function(ctx.pc) ? 1 : 0) << "\n";
-            dump_recent();
-            return false;
-        }
-    }
-    std::cerr << "[tow2-iso] " << tag << " step limit=" << max_steps
-              << " at pc=" << psprecomp::hex32(ctx.pc) << "\n";
-    dump_recent();
-    return false;
-}
-
 // Restore the field-scene request that the charmake return path never issues.
 //
 // Normal field entry (around 0x0898E2FC) does, in order:
@@ -2255,7 +2196,7 @@ void field_scenario_model(psprecomp::Runtime &runtime,
     attempted = true;
 
     std::uint32_t sceneId = 0u;
-    if (const char *text = std::getenv("PSPRECOMP_TOW2_SCENE_RESTORE_ID")) {
+    if (const char *text = tow2::env_value("PSPRECOMP_TOW2_SCENE_RESTORE_ID")) {
         const unsigned long value = std::strtoul(text, nullptr, 0);
         if (value < 28ul) sceneId = static_cast<std::uint32_t>(value);
     }
@@ -2273,7 +2214,7 @@ void field_scenario_model(psprecomp::Runtime &runtime,
     // deserialises quest/qdata.bin into the scene block at manager+4 through
     // 0x088181C0). It needs the quest subsystem, so it is a separate probe.
     //   PSPRECOMP_TOW2_LOAD_QDATA=1
-    if (std::getenv("PSPRECOMP_TOW2_LOAD_QDATA") != nullptr) {
+    if (tow2::env_present("PSPRECOMP_TOW2_LOAD_QDATA")) {
         try {
             psprecomp::AllegrexContext load_ctx = ctx;
             load_ctx.set_gpr(4, kManager);
@@ -2322,9 +2263,9 @@ void field_scenario_model(psprecomp::Runtime &runtime,
     // 0x088177C8(manager, 3, arg).
     //   PSPRECOMP_TOW2_FIELD_SETUP=1
     //   PSPRECOMP_TOW2_FIELD_SETUP_ARG=<value passed as arg2> (default 0)
-    if (std::getenv("PSPRECOMP_TOW2_FIELD_SETUP") != nullptr) {
+    if (tow2::env_present("PSPRECOMP_TOW2_FIELD_SETUP")) {
         std::uint32_t arg = 0u;
-        if (const char *text = std::getenv("PSPRECOMP_TOW2_FIELD_SETUP_ARG"))
+        if (const char *text = tow2::env_value("PSPRECOMP_TOW2_FIELD_SETUP_ARG"))
             arg = static_cast<std::uint32_t>(std::strtoul(text, nullptr, 0));
         try {
             psprecomp::AllegrexContext setup_ctx = ctx;
@@ -2414,7 +2355,7 @@ void field_actor_append_model(psprecomp::Runtime &runtime,
     // one extra row, instead of the read-only image table.
     //   PSPRECOMP_TOW2_ACTOR_TABLE_COPY=1
     std::uint32_t definitions = kDefinitions;
-    if (std::getenv("PSPRECOMP_TOW2_ACTOR_TABLE_COPY") != nullptr) {
+    if (tow2::env_present("PSPRECOMP_TOW2_ACTOR_TABLE_COPY")) {
         constexpr std::uint32_t kRows = 12u;
         constexpr std::uint32_t kStride = 0x30u;
         constexpr std::uint32_t kBytes = kRows * kStride;
@@ -2488,393 +2429,16 @@ void delete_thread(psprecomp::Runtime &runtime, psprecomp::AllegrexContext &ctx)
         return;
     }
 
-    if (std::getenv("PSPRECOMP_TOW2_MOVIE_RESULT") != nullptr &&
-        target->second.name == "soundThread" && ctx.gpr[30] != 0u &&
-        runtime.memory().contains(ctx.gpr[30] + 0x2Cu, 4u)) {
-        std::cerr << "[tow2] movie result="
-                  << psprecomp::hex32(runtime.memory().load32(ctx.gpr[30] + 0x2Cu))
-                  << " fp=" << psprecomp::hex32(ctx.gpr[30]) << "\n";
-    }
+    features::intro_movie::note_thread_deleted(runtime, ctx, target->second.name);
     if (thread_diag()) {
         std::cerr << "[tow2] delete thread uid=" << uid << " name=\""
                   << target->second.name << "\" pc="
                   << psprecomp::hex32(target->second.context.pc) << "\n";
     }
-    if (std::getenv("PSPRECOMP_TOW2_TITLE_TRIGGER") != nullptr &&
-        target->second.name == "soundThread") {
-        g_movie_done = true;
-        const std::uint32_t title_object =
-            runtime.memory().contains(0x08D14F10u, 4u)
-                ? runtime.memory().load32(0x08D14F10u) : 0u;
-        g_title_object = title_object;
-        const std::uint32_t scene_object =
-            runtime.memory().contains(0x08D14F2Cu, 4u)
-                ? runtime.memory().load32(0x08D14F2Cu) : 0u;
-        std::uint32_t scene_id = 0xFFFFFFFFu;
-        if (scene_object != 0u &&
-            runtime.memory().contains(scene_object + 4u, 2u)) {
-            scene_id = runtime.memory().load16(scene_object + 4u);
-        }
-        std::cerr << "[tow2-title] scene object="
-                  << psprecomp::hex32(scene_object)
-                  << " id=" << psprecomp::hex32(scene_id) << "\n";
-        if (std::getenv("PSPRECOMP_TOW2_SCAN_FN_PTR") != nullptr) {
-            constexpr std::uint32_t kActivationPc = 0x08970A00u;
-            for (std::uint32_t address = 0x08800000u;
-                 address < 0x0A000000u; address += 4u) {
-                if (!runtime.memory().contains(address, 4u)) continue;
-                if (runtime.memory().load32(address) == kActivationPc) {
-                    std::cerr << "[tow2-fnptr] 0x08970A00 at="
-                              << psprecomp::hex32(address) << "\n";
-                }
-            }
-        }
-        if (scene_object != 0u &&
-            runtime.memory().contains(scene_object + 0x3C80u, 1u)) {
-            const std::uint8_t active =
-                runtime.memory().load8(scene_object + 0x3C80u);
-            std::cerr << "[tow2-title] scene active="
-                      << static_cast<unsigned>(active) << "\n";
-            if (active == 0u) {
-                runtime.memory().store8(scene_object + 0x3C80u, 1u);
-                std::cerr << "[tow2-title] forced scene active=1\n";
-            }
-        }
-        if (const char *scene_id_text = std::getenv("PSPRECOMP_TOW2_SCENE_ID")) {
-            if (scene_object != 0u &&
-                runtime.memory().contains(scene_object + 4u, 2u)) {
-                char *end = nullptr;
-                const unsigned long value = std::strtoul(scene_id_text, &end, 0);
-                if (end != scene_id_text && *end == '\0' && value < 28u) {
-                    runtime.memory().store16(
-                        scene_object + 4u, static_cast<std::uint16_t>(value));
-                    std::cerr << "[tow2-title] forced scene id=" << value
-                              << "\n";
-                }
-            }
-        }
-        if (std::getenv("PSPRECOMP_TOW2_TITLE_VTABLE") != nullptr &&
-            title_object != 0u &&
-            runtime.memory().contains(title_object + 12032u + 4u, 4u)) {
-            const std::uint32_t container = title_object + 12032u;
-            const std::uint32_t vtable = runtime.memory().load32(container);
-            std::cerr << "[tow2-vt] container=" << psprecomp::hex32(container)
-                      << " vtable=" << psprecomp::hex32(vtable)
-                      << " state="
-                      << psprecomp::hex32(
-                             runtime.memory().load32(container + 1228u))
-                      << "\n";
-            std::cerr << "[tow2-flags] b68="
-                      << static_cast<unsigned>(runtime.memory().load8(0x08CAE068u))
-                      << " b70="
-                      << static_cast<unsigned>(runtime.memory().load8(0x08CAE070u))
-                      << " w60="
-                      << psprecomp::hex32(runtime.memory().load32(0x08CAE060u))
-                      << "\n";
-            for (std::uint32_t index = 0; index < 32u; ++index) {
-                if (!runtime.memory().contains(vtable + index * 4u, 4u)) break;
-                std::cerr << "[tow2-vt] +" << index * 4u << " = "
-                          << psprecomp::hex32(
-                                 runtime.memory().load32(vtable + index * 4u))
-                          << "\n";
-            }
-        }
-        if (std::getenv("PSPRECOMP_TOW2_SCENE_START") != nullptr) {
-            // Real scene-change path used by the title script at 0x0897C684:
-            //   scene = 0x08AC5428();
-            //   0x08814628(scene, 1);
-            psprecomp::AllegrexContext manager_ctx = ctx;
-            manager_ctx.set_gpr(4, 0u);
-            manager_ctx.set_gpr(29, ctx.gpr[29] - 0x1000u);
-            const bool manager_ok = run_isolated_aot(
-                runtime, manager_ctx, 0x08AC5428u, kIsolatedReturnSentinel,
-                200000, "scene-manager");
-            const std::uint32_t scene_manager = manager_ctx.gpr[2];
-            std::cerr << "[tow2-scene] manager ok=" << (manager_ok ? 1 : 0)
-                      << " value=" << psprecomp::hex32(scene_manager) << "\n";
-            psprecomp::AllegrexContext start_ctx = ctx;
-            start_ctx.set_gpr(4, scene_manager);
-            start_ctx.set_gpr(29, ctx.gpr[29] - 0x4000u);
-            if (std::getenv("PSPRECOMP_TOW2_SCENE_REG") != nullptr) {
-                psprecomp::AllegrexContext reg_ctx = ctx;
-                reg_ctx.set_gpr(4, scene_manager);
-                reg_ctx.set_gpr(5, 0u);
-                reg_ctx.set_gpr(6, 0u);
-                reg_ctx.set_gpr(7, scene_manager); // candidate scene object
-                reg_ctx.set_gpr(8, 0u);
-                reg_ctx.set_gpr(9, 0u);
-                reg_ctx.set_gpr(29, ctx.gpr[29] - 0x2000u);
-                const bool reg_ok = run_isolated_aot(
-                    runtime, reg_ctx, 0x08814AECu, kIsolatedReturnSentinel,
-                    200000, "scene-reg");
-                std::cerr << "[tow2-scene] register ok=" << (reg_ok ? 1 : 0)
-                          << " object=" << psprecomp::hex32(scene_manager)
-                          << " fields=" << psprecomp::hex32(
-                                 runtime.memory().load32(scene_manager + 15340u))
-                          << "," << psprecomp::hex32(
-                                 runtime.memory().load32(scene_manager + 15348u))
-                          << "\n";
-            }
-            for (std::uint32_t mode = 0; mode < 3u; ++mode) {
-                start_ctx.set_gpr(4, scene_manager);
-                start_ctx.set_gpr(5, mode);
-                const bool start_ok = run_isolated_aot(
-                    runtime, start_ctx, 0x08814628u, kIsolatedReturnSentinel,
-                    2000000, "scene-start");
-                std::cerr << "[tow2-scene] start(" << mode
-                          << ") ok=" << (start_ok ? 1 : 0)
-                          << " ret=" << psprecomp::hex32(start_ctx.gpr[2])
-                          << " pc=" << psprecomp::hex32(start_ctx.pc) << "\n";
-                log_scene_state(runtime, "after-start");
-            }
-        }
-
-        if (title_object != 0u &&
-            runtime.memory().contains(title_object + 0x4F68u, 1u)) {
-            runtime.memory().store8(title_object + 0x4F68u, 0u);
-            std::cerr << "[tow2-title] cleared movie flag object="
-                      << psprecomp::hex32(title_object) << "\n";
-        }
-        if (title_object != 0u) {
-            if (std::getenv("PSPRECOMP_TOW2_GE_DRAW_STUB") != nullptr) {
-                runtime.register_function(0x08A76ED8u, &ge_draw_stub,
-                                          "tow2_ge_draw_stub_trigger");
-            }
-            if (runtime.memory().contains(0x08D030D0u, 0x34u)) {
-                const std::uint32_t scratch =
-                    (g_partitions.next_address + 0xFFu) & ~0xFFu;
-                if (scratch + 0x40u <= g_scheduler.next_stack_top &&
-                    runtime.memory().contains(scratch, 0x40u)) {
-                    for (std::uint32_t off = 0; off < 0x40u; off += 4u) {
-                        runtime.memory().store32(scratch + off, 0u);
-                    }
-                    g_partitions.next_address = scratch + 0x40u;
-                    runtime.memory().store32(0x08D03100u, scratch);
-                    std::cerr << "[tow2-title] seeded GE context="
-                              << psprecomp::hex32(scratch) << "\n";
-                }
-            }
-            psprecomp::AllegrexContext load_ctx = ctx;
-            load_ctx.set_gpr(4, title_object);
-            load_ctx.set_gpr(29, ctx.gpr[29] - 0x1000u);
-            const bool load_ok = run_isolated_aot(runtime, load_ctx, 0x08A4B0FCu,
-                                                  kIsolatedReturnSentinel, 200000,
-                                                  "load");
-            std::cerr << "[tow2-title] load ok=" << (load_ok ? 1 : 0)
-                      << " object=" << psprecomp::hex32(title_object) << "\n";
-            if (std::getenv("PSPRECOMP_TOW2_TITLE_ARC_OPEN") != nullptr) {
-                psprecomp::AllegrexContext arc_ctx = ctx;
-                arc_ctx.set_gpr(4, 0x08C23BB0u); // "title/title.arc"
-                arc_ctx.set_gpr(5, 0u);
-                arc_ctx.set_gpr(29, ctx.gpr[29] - 0x2000u);
-                const bool open_ok = run_isolated_aot(
-                    runtime, arc_ctx, 0x08A7384Cu, kIsolatedReturnSentinel,
-                    200000, "open");
-                std::cerr << "[tow2-title] title.arc open ok="
-                          << (open_ok ? 1 : 0)
-                          << " ret=" << psprecomp::hex32(arc_ctx.gpr[2])
-                          << "\n";
-            }
-            if (std::getenv("PSPRECOMP_TOW2_TITLE_MOUNT") != nullptr) {
-                // 0x088206D8 is the title-screen archive-mount routine
-                // ("title/title.arc" -> mount point "TitleArchive/"). It is
-                // only referenced from a relocated data pointer, so it never
-                // runs through the normal boot path in the native port.
-                psprecomp::AllegrexContext mount_ctx = ctx;
-                mount_ctx.set_gpr(4, 0u);
-                mount_ctx.set_gpr(29, ctx.gpr[29] - 0x2000u);
-                const bool mount_ok = run_isolated_aot(
-                    runtime, mount_ctx, 0x088206D8u, kIsolatedReturnSentinel,
-                    200000, "mount");
-                std::cerr << "[tow2-title] mount ok=" << (mount_ok ? 1 : 0)
-                          << " ret=" << psprecomp::hex32(mount_ctx.gpr[2])
-                          << "\n";
-            }
-            if (std::getenv("PSPRECOMP_TOW2_TITLE_MOUNT_THREAD") != nullptr) {
-                // The mount routine waits on a worker semaphore, so it cannot
-                // run inside the isolated dispatcher (which never lets other
-                // guest threads run). Start it as a real guest thread instead.
-                psprecomp::AllegrexContext mount_thread_ctx = ctx;
-                mount_thread_ctx.set_gpr(4, 0u);
-                mount_thread_ctx.set_gpr(5, 0x088206D8u);
-                mount_thread_ctx.set_gpr(6, 17u);
-                mount_thread_ctx.set_gpr(7, 0x4000u);
-                mount_thread_ctx.set_gpr(8, 0u);
-                create_thread(runtime, mount_thread_ctx);
-                const std::int32_t mount_uid =
-                    static_cast<std::int32_t>(mount_thread_ctx.gpr[2]);
-                if (mount_uid > 0) {
-                    psprecomp::AllegrexContext start_ctx = ctx;
-                    start_ctx.set_gpr(4, static_cast<std::uint32_t>(mount_uid));
-                    start_ctx.set_gpr(5, 0u);
-                    start_ctx.set_gpr(6, 0u);
-                    start_thread(runtime, start_ctx);
-                    std::cerr << "[tow2-title] mount thread uid=" << mount_uid
-                              << "\n";
-                    g_mount_thread_uid = mount_uid;
-                    if (std::getenv("PSPRECOMP_TOW2_DRIVE_CONTAINER") != nullptr) {
-                        g_drive_container_countdown = 20000;
-                    }
-                    if (std::getenv("PSPRECOMP_TOW2_HOLD_USER_MAIN") != nullptr) {
-                        for (auto &[thread_uid, thread] : g_scheduler.threads) {
-                            if (thread.name != "user_main") continue;
-                            thread.state = ThreadState::Delayed;
-                            thread.delay_until_us =
-                                std::numeric_limits<std::uint64_t>::max();
-                            thread.delay_sequence = g_scheduler.next_sequence++;
-                            g_scheduler.ready.erase(
-                                std::remove_if(
-                                    g_scheduler.ready.begin(),
-                                    g_scheduler.ready.end(),
-                                    [thread_uid = thread_uid](const ReadyEntry &entry) {
-                                        return entry.uid == thread_uid;
-                                    }),
-                                g_scheduler.ready.end());
-                            std::cerr << "[tow2-sched] held user_main uid="
-                                      << thread_uid << " until mount completes\n";
-                        }
-                    }
-                } else {
-                    std::cerr << "[tow2-title] mount thread create failed="
-                              << psprecomp::hex32(mount_thread_ctx.gpr[2])
-                              << "\n";
-                }
-            }
-            if (std::getenv("PSPRECOMP_TOW2_VFS_FIND") != nullptr) {
-                // Probe the engine VFS mount table after the title mount:
-                // manager = 0x08AC5338(), then 0x08A59378(manager, path).
-                psprecomp::AllegrexContext mgr_ctx = ctx;
-                mgr_ctx.set_gpr(29, ctx.gpr[29] - 0x1000u);
-                const bool mgr_ok = run_isolated_aot(
-                    runtime, mgr_ctx, 0x08AC5338u, kIsolatedReturnSentinel,
-                    200000, "manager");
-                const std::uint32_t manager = mgr_ctx.gpr[2];
-                std::cerr << "[tow2-vfs] manager ok=" << (mgr_ok ? 1 : 0)
-                          << " value=" << psprecomp::hex32(manager) << "\n";
-                psprecomp::AllegrexContext find_ctx = ctx;
-                find_ctx.set_gpr(4, manager);
-                find_ctx.set_gpr(5, 0x08C239A4u); // "TitleArchive/water_02.ppt"
-                find_ctx.set_gpr(29, ctx.gpr[29] - 0x2000u);
-                const bool find_ok = run_isolated_aot(
-                    runtime, find_ctx, 0x08A59378u, kIsolatedReturnSentinel,
-                    200000, "find");
-                std::cerr << "[tow2-vfs] find ok=" << (find_ok ? 1 : 0)
-                          << " ret=" << psprecomp::hex32(find_ctx.gpr[2])
-                          << "\n";
-            }
-            if (std::getenv("PSPRECOMP_TOW2_EZBIND_PROBE") != nullptr) {
-                // Drive the engine's own synchronous open wrapper
-                // (0x08A7384C) with the title archive path. Opening the file
-                // through guest code proves the path is reachable; the host
-                // then parses the container natively in inspect_ezbind_archive.
-                constexpr char kTitleArchive[] =
-                    "disc0:/PSP_GAME/USRDIR/title/title.arc";
-                const std::uint32_t text = ctx.gpr[29] - 0x80u;
-                bool writable = runtime.memory().contains(text, sizeof(kTitleArchive));
-                for (std::size_t i = 0; writable && i < sizeof(kTitleArchive); ++i) {
-                    runtime.memory().store8(text + static_cast<std::uint32_t>(i),
-                                            static_cast<std::uint8_t>(kTitleArchive[i]));
-                }
-                psprecomp::AllegrexContext open_ctx = ctx;
-                open_ctx.set_gpr(4, text);
-                open_ctx.set_gpr(5, 1u);
-                open_ctx.set_gpr(6, 0u);
-                open_ctx.set_gpr(29, ctx.gpr[29] - 0x2000u);
-                const bool open_ok = run_isolated_aot(
-                    runtime, open_ctx, 0x08A7384Cu, kIsolatedReturnSentinel,
-                    200000, "ezbind-open");
-                std::cerr << "[tow2-title] title.arc guest open ok="
-                          << (open_ok ? 1 : 0)
-                          << " fd=" << psprecomp::hex32(open_ctx.gpr[2]) << "\n";
-            }
-
-            if (std::getenv("PSPRECOMP_TOW2_TITLE_MOUNT_THREAD") == nullptr) {
-            psprecomp::AllegrexContext creator_ctx{};
-            creator_ctx.gpr[4] = 0u;
-            creator_ctx.gpr[5] = kTitleCreatorThread;
-            creator_ctx.gpr[6] = 17u;
-            creator_ctx.gpr[7] = 0x4000u;
-            creator_ctx.gpr[8] = 0u;
-            create_thread(runtime, creator_ctx);
-            const std::int32_t creator_uid =
-                static_cast<std::int32_t>(creator_ctx.gpr[2]);
-            if (creator_uid > 0) {
-                psprecomp::AllegrexContext start_ctx{};
-                start_ctx.gpr[4] = static_cast<std::uint32_t>(creator_uid);
-                start_ctx.gpr[5] = 0u;
-                start_ctx.gpr[6] = 0u;
-                start_thread(runtime, start_ctx);
-                std::cerr << "[tow2-title] creator uid=" << creator_uid
-                          << " object=" << psprecomp::hex32(title_object) << "\n";
-            } else {
-                std::cerr << "[tow2-title] creator create failed="
-                          << psprecomp::hex32(creator_ctx.gpr[2]) << "\n";
-            }
-
-            psprecomp::AllegrexContext state_ctx{};
-            state_ctx.gpr[4] = 0u;
-            state_ctx.gpr[5] = kTitleStateThread;
-            state_ctx.gpr[6] = 17u;
-            state_ctx.gpr[7] = 0x4000u;
-            state_ctx.gpr[8] = 0u;
-            create_thread(runtime, state_ctx);
-            const std::int32_t state_uid =
-                static_cast<std::int32_t>(state_ctx.gpr[2]);
-            if (state_uid > 0) {
-                psprecomp::AllegrexContext start_ctx{};
-                start_ctx.gpr[4] = static_cast<std::uint32_t>(state_uid);
-                start_ctx.gpr[5] = 0u;
-                start_ctx.gpr[6] = 0u;
-                start_thread(runtime, start_ctx);
-                std::cerr << "[tow2-title] state uid=" << state_uid << "\n";
-            } else {
-                std::cerr << "[tow2-title] state create failed="
-                          << psprecomp::hex32(state_ctx.gpr[2]) << "\n";
-            }
-
-            psprecomp::AllegrexContext title_ctx{};
-            title_ctx.gpr[4] = 0u;
-            title_ctx.gpr[5] = kTitleThreadCreator;
-            title_ctx.gpr[6] = 17u;
-            title_ctx.gpr[7] = 0x4000u;
-            title_ctx.gpr[8] = 0u;
-            create_thread(runtime, title_ctx);
-            const std::int32_t title_uid =
-                static_cast<std::int32_t>(title_ctx.gpr[2]);
-            if (title_uid > 0) {
-                psprecomp::AllegrexContext start_ctx{};
-                start_ctx.gpr[4] = static_cast<std::uint32_t>(title_uid);
-                start_ctx.gpr[5] = 0u;
-                start_ctx.gpr[6] = 0u;
-                start_thread(runtime, start_ctx);
-                std::cerr << "[tow2-title] title uid=" << title_uid << "\n";
-            } else {
-                std::cerr << "[tow2-title] title create failed="
-                          << psprecomp::hex32(title_ctx.gpr[2]) << "\n";
-            }
-
-            psprecomp::AllegrexContext state2_ctx{};
-            state2_ctx.gpr[4] = 0u;
-            state2_ctx.gpr[5] = kTitleState2Thread;
-            state2_ctx.gpr[6] = 17u;
-            state2_ctx.gpr[7] = 0x8000u;
-            state2_ctx.gpr[8] = 0u;
-            create_thread(runtime, state2_ctx);
-            const std::int32_t state2_uid =
-                static_cast<std::int32_t>(state2_ctx.gpr[2]);
-            if (state2_uid > 0) {
-                psprecomp::AllegrexContext start_ctx{};
-                start_ctx.gpr[4] = static_cast<std::uint32_t>(state2_uid);
-                start_ctx.gpr[5] = 0u;
-                start_ctx.gpr[6] = 0u;
-                start_thread(runtime, start_ctx);
-                std::cerr << "[tow2-title] state2 uid=" << state2_uid << "\n";
-            } else {
-                std::cerr << "[tow2-title] state2 create failed="
-                          << psprecomp::hex32(state2_ctx.gpr[2]) << "\n";
-            }
-            }
-        }
+    // Title-screen handoff: the module checks PSPRECOMP_TOW2_TITLE_TRIGGER
+    // itself and does nothing for ordinary thread deletions.
+    if (target->second.name == "soundThread") {
+        features::title_screen::on_sound_thread_deleted(runtime, ctx);
     }
 
     // The target must not be scheduled again, even if the caller skipped
@@ -2992,7 +2556,7 @@ void evf_log(const char *op, std::uint32_t uid, const EventFlagRecord &flag,
         flag.name == "cSoundMusic" || flag.name == "cSoundVoice" ||
         flag.name == "cOnMediaStream";
     if (!interesting) return;
-    if (!g_mpeg_video_eof && flag.name != "control_waitFlag") return;
+    if (!features::intro_movie::video_eof() && flag.name != "control_waitFlag") return;
     static std::unordered_map<std::string, std::uint32_t> counts;
     auto &count = counts[flag.name];
     if (count >= 20u) return;
@@ -3104,7 +2668,7 @@ void poll_event_flag(psprecomp::Runtime &runtime, psprecomp::AllegrexContext &ct
         static bool first_object = true;
         static bool eof_object = false;
         const std::uint32_t object = ctx.gpr[18];
-        if ((first_object || (g_mpeg_video_eof && !eof_object)) &&
+        if ((first_object || (features::intro_movie::video_eof() && !eof_object)) &&
             object != 0u && runtime.memory().contains(object, 0x30u)) {
             std::cerr << "[tow2-sound] stream object=" << psprecomp::hex32(object)
                       << " +00=" << psprecomp::hex32(runtime.memory().load32(object + 0x00u))
@@ -3121,10 +2685,10 @@ void poll_event_flag(psprecomp::Runtime &runtime, psprecomp::AllegrexContext &ct
                       << " +2C=" << psprecomp::hex32(runtime.memory().load32(object + 0x2Cu))
                       << "\n";
             first_object = false;
-            if (g_mpeg_video_eof) eof_object = true;
+            if (features::intro_movie::video_eof()) eof_object = true;
         }
     }
-    if (sound_diag() && g_mpeg_video_eof && flag->second.name == "cOnMediaStream") {
+    if (sound_diag() && features::intro_movie::video_eof() && flag->second.name == "cOnMediaStream") {
         static std::uint32_t logs = 0u;
         if (logs++ < 100u) {
             const auto current = g_scheduler.threads.find(g_scheduler.current_uid);
@@ -3138,8 +2702,8 @@ void poll_event_flag(psprecomp::Runtime &runtime, psprecomp::AllegrexContext &ct
     }
     // Diagnostic: some media consumers clear the event bits on the first poll
     // and then keep polling. Re-publish the event while probing the title gate.
-    if (std::getenv("PSPRECOMP_TOW2_FORCE_MEDIA_EVENTS") != nullptr &&
-        g_mpeg_video_eof && flag->second.name == "cOnMediaStream" && bits == 0x0Fu) {
+    if (tow2::env_present("PSPRECOMP_TOW2_FORCE_MEDIA_EVENTS") &&
+        features::intro_movie::video_eof() && flag->second.name == "cOnMediaStream" && bits == 0x0Fu) {
         flag->second.pattern |= 0x0Fu;
     }
     if (!event_flag_satisfied(flag->second.pattern, waiter)) {
@@ -3207,7 +2771,7 @@ void sleep_thread(psprecomp::Runtime &runtime, psprecomp::AllegrexContext &ctx) 
     }
     static std::uint64_t sleeps = 0u;
     ++sleeps;
-    if (std::getenv("PSPRECOMP_TOW2_SCHED_DIAG") != nullptr &&
+    if (tow2::env_present("PSPRECOMP_TOW2_SCHED_DIAG") &&
         g_scheduler.current_uid == 1 && sleeps < 400u) {
         std::cerr << "[tow2-sched] sleep uid=" << g_scheduler.current_uid
                   << " name=\"" << current->second.name << "\""
@@ -3238,7 +2802,7 @@ void wakeup_thread(psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
     }
     static std::uint64_t wakeups = 0u;
     ++wakeups;
-    if (std::getenv("PSPRECOMP_TOW2_SCHED_DIAG") != nullptr &&
+    if (tow2::env_present("PSPRECOMP_TOW2_SCHED_DIAG") &&
         wakeups < 400u) {
         std::cerr << "[tow2-sched] wakeup uid=" << uid
                   << " name=\"" << thread->second.name << "\""
@@ -3297,7 +2861,7 @@ void inspect_ezbind_archive(const std::filesystem::path &host_path,
     g_ezbind_archives.emplace(psp_path, std::move(archive));
 }
 
-std::filesystem::path umd_image_path(psprecomp::Runtime &runtime) {    if (const char *configured = std::getenv("PSPRECOMP_TOW2_ISO");
+std::filesystem::path umd_image_path(psprecomp::Runtime &runtime) {    if (const char *configured = tow2::env_value("PSPRECOMP_TOW2_ISO");
         configured != nullptr && *configured != '\0') {
         return std::filesystem::path(configured);
     }
@@ -3350,9 +2914,10 @@ std::int32_t open_host_file(psprecomp::Runtime &runtime, const std::string &psp_
     handle.psp_path = psp_path;
     handle.writable = (flags & 3u) != 1u; // O_WRONLY or O_RDWR
     if (host_path.extension() == ".pmf") {
-        g_pmf_host_path = host_path.string();
-        g_pmf_packet_count =
-            static_cast<std::uint32_t>(handle.size / 2048u);
+        // PSMF packets are 2048 bytes; the packet count drives ringbuffer
+        // accounting for the intro movie (features/tow2_intro_movie.cpp).
+        features::intro_movie::note_pmf_source(
+            host_path.string(), static_cast<std::uint32_t>(handle.size / 2048u));
     }
 
     const std::int32_t fd = g_next_fd++;
@@ -3447,8 +3012,8 @@ std::int32_t read_host_file(psprecomp::Runtime &runtime, std::int32_t fd,
                   << " ra=" << psprecomp::hex32(caller_ra)
                   << " uid=" << g_scheduler.current_uid << "\n";
         if (got >= 2000000u) g_charmake_archive_loaded = true;
-        g_title_arc_buffer = buffer;
-        g_title_arc_bytes = static_cast<std::uint32_t>(got);
+        features::title_screen::note_title_archive_loaded(
+            buffer, static_cast<std::uint32_t>(got));
         if (runtime.memory().contains(buffer + 0x160u, 16u) &&
             runtime.memory().contains(buffer + 0x26Cu, 4u)) {
             char name[16] = {};
@@ -3778,131 +3343,6 @@ void load_libfile_module(psprecomp::Runtime &runtime, const std::filesystem::pat
 }
 
 // ---------------------------------------------------------------------------
-// MPEG/Atrac host decoding
-// ---------------------------------------------------------------------------
-
-std::uint32_t byte_swap32(std::uint32_t value) {
-    return ((value & 0x000000FFu) << 24u) |
-           ((value & 0x0000FF00u) << 8u) |
-           ((value & 0x00FF0000u) >> 8u) |
-           ((value & 0xFF000000u) >> 24u);
-}
-
-MpegState *mpeg_state_for(psprecomp::Runtime &runtime, std::uint32_t address) {
-    if (address == 0u || !runtime.memory().contains(address, 4u)) return nullptr;
-    const std::uint32_t handle = runtime.memory().load32(address);
-    if (auto found = g_mpeg_states.find(handle); found != g_mpeg_states.end())
-        return &found->second;
-    if (auto found = g_mpeg_states.find(address); found != g_mpeg_states.end())
-        return &found->second;
-    return nullptr;
-}
-
-// Mark one guest ringbuffer packet as consumed. The title throttles its movie
-// loop on sceMpegRingbufferAvailableSize, so keeping the used count at capacity
-// stalls the post-movie transition forever.
-void consume_mpeg_packet(psprecomp::Runtime &runtime, std::uint32_t mpeg) {
-    MpegState *state = mpeg_state_for(runtime, mpeg);
-    if (state == nullptr || state->ringbuffer == 0u ||
-        !runtime.memory().contains(state->ringbuffer, 48u)) {
-        return;
-    }
-    const std::uint32_t used = runtime.memory().load32(state->ringbuffer + 12u);
-    if (used > 0u) runtime.memory().store32(state->ringbuffer + 12u, used - 1u);
-    const std::uint32_t read = runtime.memory().load32(state->ringbuffer + 4u);
-    runtime.memory().store32(state->ringbuffer + 4u, read + 1u);
-}
-
-bool ensure_atrac_player(psprecomp::Runtime &runtime, std::string &error) {
-    if (g_atrac_player && g_atrac_player->is_open()) return true;
-    std::string path = g_pmf_host_path;
-    if (path.empty()) {
-        path = (runtime.game_root() / "PSP_GAME" / "USRDIR" / "title" / "title.pmf").string();
-    }
-    std::error_code filesystem_error;
-    if (!std::filesystem::is_regular_file(path, filesystem_error)) {
-        error = "Atrac source not found: " + path;
-        return false;
-    }
-    auto player = std::make_unique<tow2::AtracPlayer>();
-    if (!player->open(path, error)) return false;
-    g_atrac_player = std::move(player);
-    if (mpeg_diag())
-        std::cerr << "[tow2-mpeg] opened Atrac stream, frames="
-                  << g_atrac_player->decoded_frames() << "\n";
-    return true;
-}
-
-bool ensure_mpeg_player(psprecomp::Runtime &runtime, std::string &error) {
-    if (g_mpeg_player && g_mpeg_player->is_open()) return true;
-    std::string path = g_pmf_host_path;
-    if (path.empty()) {
-        path = (runtime.game_root() / "PSP_GAME" / "USRDIR" / "title" / "title.pmf").string();
-    }
-    std::error_code filesystem_error;
-    if (!std::filesystem::is_regular_file(path, filesystem_error)) {
-        error = "PMF source not found: " + path;
-        return false;
-    }
-    auto player = std::make_unique<tow2::MpegPlayer>();
-    if (!player->open(path, error)) return false;
-    g_mpeg_player = std::move(player);
-    if (mpeg_diag()) std::cerr << "[tow2-mpeg] opened host stream \"" << path << "\"\n";
-    return true;
-}
-
-bool write_mpeg_frame(psprecomp::Runtime &runtime, std::uint32_t destination,
-                      std::uint32_t frame_width, std::uint32_t pixel_mode,
-                      const std::vector<std::uint8_t> &rgba, int width, int height) {
-    if (destination == 0u || width <= 0 || height <= 0 ||
-        frame_width == 0u || frame_width > 2048u) return false;
-    const std::uint32_t copy_width = std::min<std::uint32_t>(
-        static_cast<std::uint32_t>(width), frame_width);
-    const std::uint32_t bytes_per_pixel = pixel_mode == 3u ? 4u : 2u;
-    const std::uint64_t required = static_cast<std::uint64_t>(frame_width) *
-                                   static_cast<std::uint64_t>(height) * bytes_per_pixel;
-    if (required > 0x10000000u ||
-        !runtime.memory().contains(destination, static_cast<std::size_t>(required))) {
-        return false;
-    }
-    for (int y = 0; y < height; ++y) {
-        const std::uint8_t *source = rgba.data() +
-            static_cast<std::size_t>(y) * static_cast<std::size_t>(width) * 4u;
-        const std::uint32_t row = destination + static_cast<std::uint32_t>(y) *
-            frame_width * bytes_per_pixel;
-        for (std::uint32_t x = 0; x < copy_width; ++x) {
-            const std::uint8_t r = source[x * 4u + 0u];
-            const std::uint8_t g = source[x * 4u + 1u];
-            const std::uint8_t b = source[x * 4u + 2u];
-            if (pixel_mode == 3u) {
-                runtime.memory().store32(row + x * 4u,
-                    static_cast<std::uint32_t>(r) |
-                    (static_cast<std::uint32_t>(g) << 8u) |
-                    (static_cast<std::uint32_t>(b) << 16u));
-            } else if (pixel_mode == 0u) {
-                runtime.memory().store16(row + x * 2u,
-                    static_cast<std::uint16_t>(((r >> 3u) << 11u) |
-                                               ((g >> 2u) << 5u) |
-                                               (b >> 3u)));
-            } else if (pixel_mode == 1u) {
-                runtime.memory().store16(row + x * 2u,
-                    static_cast<std::uint16_t>(((b >> 3u) << 11u) |
-                                               ((g >> 3u) << 6u) |
-                                               ((r >> 3u) << 1u) | 1u));
-            } else if (pixel_mode == 2u) {
-                runtime.memory().store16(row + x * 2u,
-                    static_cast<std::uint16_t>(((b >> 4u) << 12u) |
-                                               ((g >> 4u) << 8u) |
-                                               ((r >> 4u) << 4u)));
-            } else {
-                return false;
-            }
-        }
-    }
-    return true;
-}
-
-// ---------------------------------------------------------------------------
 // sceLibFont (minimal boot contract)
 // ---------------------------------------------------------------------------
 
@@ -4123,7 +3563,7 @@ void font_get_glyph(psprecomp::Runtime &runtime, psprecomp::AllegrexContext &ctx
     }
     HostGlyph glyph;
     rasterize_host_glyph(ctx.gpr[5] & 0xFFFFu, g_font_pixel_height, glyph);
-    if (std::getenv("PSPRECOMP_TOW2_LIBFONT_DIAG") != nullptr &&
+    if (tow2::env_present("PSPRECOMP_TOW2_LIBFONT_DIAG") &&
         g_scheduler.now_us > 25000000u) {
         static std::uint32_t logged = 0u;
         if (logged++ < 64u) {
@@ -4368,7 +3808,7 @@ void create_mutex(psprecomp::Runtime &runtime, psprecomp::AllegrexContext &ctx) 
     // Treating it as pre-owned deadlocks the module dispatcher. Keep this
     // profile default; PSPRECOMP_TOW2_OWNED_MUTEX=1 restores strict ownership.
     const bool unowned_on_create =
-        std::getenv("PSPRECOMP_TOW2_OWNED_MUTEX") == nullptr;
+        !tow2::env_present("PSPRECOMP_TOW2_OWNED_MUTEX");
     record.count = unowned_on_create ? 0 : initial;
     record.owner = (!unowned_on_create && initial > 0)
         ? g_scheduler.current_uid : -1;
@@ -4518,7 +3958,7 @@ std::size_t g_sema_event_count = 0u;
 
 void record_sema_event(bool wait, std::int32_t sema, std::int32_t count,
                        std::uint32_t ra) {
-    if (std::getenv("PSPRECOMP_TOW2_SEMA_DIAG") == nullptr) return;
+    if (!tow2::env_present("PSPRECOMP_TOW2_SEMA_DIAG")) return;
     const auto found = g_semaphores.find(sema);
     SemaEventRecord &event = g_sema_events[g_sema_event_count % 256u];
     event.wait = wait;
@@ -4588,10 +4028,10 @@ void signal_semaphore(psprecomp::Runtime &runtime, psprecomp::AllegrexContext &c
     // semaphore, keep user_main asleep so the mount and its asset dispatch
     // complete first. The vblank model still wakes the highest-priority
     // sleeper, which is the mount thread.
-    if (std::getenv("PSPRECOMP_TOW2_HOLD_MAIN_SEMA") != nullptr &&
-        g_mount_thread_uid >= 0 &&
+    if (tow2::env_present("PSPRECOMP_TOW2_HOLD_MAIN_SEMA") &&
+        features::title_screen::mount_thread_uid() >= 0 &&
         uid == g_sleep_semaphore_uid &&
-        g_scheduler.current_uid == g_mount_thread_uid) {
+        g_scheduler.current_uid == features::title_screen::mount_thread_uid()) {
         static bool logged = false;
         if (!logged) {
             logged = true;
@@ -4607,8 +4047,8 @@ void signal_semaphore(psprecomp::Runtime &runtime, psprecomp::AllegrexContext &c
         // PSP semaphores wake the highest-priority waiter that fits.
         std::size_t best = semaphore->second.waiters.size();
         int best_priority = std::numeric_limits<int>::max();
-        const bool hold_main = g_mount_thread_uid >= 0 &&
-            std::getenv("PSPRECOMP_TOW2_HOLD_MAIN_SEMA") != nullptr;
+        const bool hold_main = features::title_screen::mount_thread_uid() >= 0 &&
+            tow2::env_present("PSPRECOMP_TOW2_HOLD_MAIN_SEMA");
         for (std::size_t i = 0; i < semaphore->second.waiters.size(); ++i) {
             const SemaphoreWaiter &candidate = semaphore->second.waiters[i];
             if (semaphore->second.value < candidate.count) continue;
@@ -4672,7 +4112,7 @@ void delete_semaphore(psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
 }
 
 std::uint64_t timeslice_interval() {
-    const char *text = std::getenv("PSPRECOMP_TOW2_TIMESLICE");
+    const char *text = tow2::env_value("PSPRECOMP_TOW2_TIMESLICE");
     if (text == nullptr || *text == '\0') return 20000u;
     char *end = nullptr;
     const unsigned long long value = std::strtoull(text, &end, 0);
@@ -4683,7 +4123,7 @@ void initialize_scheduler(psprecomp::Runtime &runtime) {
     g_scheduler = Scheduler{};
     g_scheduler.next_stack_top = kUserRamTop - kModuleStackSize;
     g_sleep_semaphore_uid = -1;
-    g_mount_thread_uid = -1;
+    features::title_screen::set_mount_thread_uid(-1);
     g_next_vblank_us = 16683u;
 
     ThreadRecord module{};
@@ -4716,53 +4156,10 @@ const char *thread_state_name(ThreadState state) {
     return "?";
 }
 
-void report_movie_state() {
-    if (std::getenv("PSPRECOMP_TOW2_MOVIE_STOP") == nullptr) return;
-    const std::uint64_t decoded =
-        g_mpeg_player != nullptr ? g_mpeg_player->decoded_frames() : 0u;
-    std::cerr << "[tow2-movie-stop] video_eof=" << (g_mpeg_video_eof ? 1 : 0)
-              << " decoded_frames=" << decoded
-              << " vcount=" << g_movie_vcount
-              << " fp=" << psprecomp::hex32(g_movie_fp)
-              << " +18=" << psprecomp::hex32(g_movie_counter_18)
-              << " +1C=" << psprecomp::hex32(g_movie_counter_1c)
-              << " +30=" << psprecomp::hex32(g_movie_counter_30)
-              << " +34=" << psprecomp::hex32(g_movie_counter_34);
-    if (g_mpeg_memory != nullptr) {
-        std::cerr << " task_state_08D0317C="
-                  << psprecomp::hex32(g_mpeg_memory->load32(0x08D0317Cu))
-                  << " task_state_08D03198="
-                  << psprecomp::hex32(g_mpeg_memory->load32(0x08D03198u));
-    }
-    std::cerr << "\n";
-    std::vector<std::uint32_t> seen;
-    for (const auto &[key, state] : g_mpeg_states) {
-        (void)key;
-        const std::uint32_t ringbuffer = state.ringbuffer;
-        if (ringbuffer == 0u ||
-            std::find(seen.begin(), seen.end(), ringbuffer) != seen.end()) {
-            continue;
-        }
-        seen.push_back(ringbuffer);
-        if (g_mpeg_memory == nullptr ||
-            !g_mpeg_memory->contains(ringbuffer, 48u)) {
-            continue;
-        }
-        std::cerr << "[tow2-movie-stop] ring=" << psprecomp::hex32(ringbuffer)
-                  << " packets=" << psprecomp::hex32(
-                         g_mpeg_memory->load32(ringbuffer + 0u))
-                  << " read=" << psprecomp::hex32(
-                         g_mpeg_memory->load32(ringbuffer + 4u))
-                  << " written=" << psprecomp::hex32(
-                         g_mpeg_memory->load32(ringbuffer + 8u))
-                  << " used=" << psprecomp::hex32(
-                         g_mpeg_memory->load32(ringbuffer + 12u)) << "\n";
-    }
-}
-
 } // namespace
 
 void report_threads() {
+    const psprecomp::GuestMemory *movie_memory = features::intro_movie::memory();
     std::cerr << "[tow2] thread states:\n";    for (const auto &[uid, thread] : g_scheduler.threads) {
         std::cerr << "  uid=" << uid << " name=\"" << thread.name
                   << "\" state=" << thread_state_name(thread.state)
@@ -4775,57 +4172,57 @@ void report_threads() {
         std::cerr << " " << entry.uid;
     }
     std::cerr << "\n";
-    if (g_mpeg_memory != nullptr &&
-        g_mpeg_memory->contains(0x08D9B920u, 4u)) {
+    if (movie_memory != nullptr &&
+        movie_memory->contains(0x08D9B920u, 4u)) {
         const std::uint32_t manager = 0x08D9B920u;
-        const std::uint32_t vtable = g_mpeg_memory->load32(manager);
+        const std::uint32_t vtable = movie_memory->load32(manager);
         const std::uint32_t impl =
-            g_mpeg_memory->contains(manager + 0x3BF4u, 4u)
-                ? g_mpeg_memory->load32(manager + 0x3BF4u) : 0u;
+            movie_memory->contains(manager + 0x3BF4u, 4u)
+                ? movie_memory->load32(manager + 0x3BF4u) : 0u;
         const std::uint32_t id =
-            g_mpeg_memory->contains(manager + 0x3BF0u, 2u)
-                ? g_mpeg_memory->load16(manager + 0x3BF0u) : 0u;
+            movie_memory->contains(manager + 0x3BF0u, 2u)
+                ? movie_memory->load16(manager + 0x3BF0u) : 0u;
         std::cerr << "[tow2] quest manager vtable="
                   << psprecomp::hex32(vtable)
                   << " scene_impl=" << psprecomp::hex32(impl)
                   << " scene_id=" << id
                   << " callback=" << psprecomp::hex32(
-                         g_mpeg_memory->contains(manager + 0x3BF8u, 4u)
-                             ? g_mpeg_memory->load32(manager + 0x3BF8u) : 0u)
+                         movie_memory->contains(manager + 0x3BF8u, 4u)
+                             ? movie_memory->load32(manager + 0x3BF8u) : 0u)
                   << "\n";
-        if (impl != 0u && g_mpeg_memory->contains(impl, 8u)) {
+        if (impl != 0u && movie_memory->contains(impl, 8u)) {
             std::cerr << "[tow2] scene vtable="
-                      << psprecomp::hex32(g_mpeg_memory->load32(impl))
-                      << " id=" << g_mpeg_memory->load32(impl + 4u) << "\n";
+                      << psprecomp::hex32(movie_memory->load32(impl))
+                      << " id=" << movie_memory->load32(impl + 4u) << "\n";
         }
     }
-    if (g_asset_owner != 0u && g_mpeg_memory != nullptr) {
+    if (g_asset_owner != 0u && movie_memory != nullptr) {
         const std::uint32_t container = g_asset_owner + 12032u;
         std::cerr << "[tow2] title owner=" << psprecomp::hex32(g_asset_owner)
                   << " container=" << psprecomp::hex32(container);
-        if (g_mpeg_memory->contains(container, 1236u)) {
+        if (movie_memory->contains(container, 1236u)) {
             std::cerr << " vtable="
-                      << psprecomp::hex32(g_mpeg_memory->load32(container))
-                      << " frame=" << g_mpeg_memory->load32(container + 1228u)
+                      << psprecomp::hex32(movie_memory->load32(container))
+                      << " frame=" << movie_memory->load32(container + 1228u)
                       << " anim=" << static_cast<unsigned>(
-                             g_mpeg_memory->load8(container + 1232u));
+                             movie_memory->load8(container + 1232u));
         }
         std::cerr << "\n";
     }
-    if (g_mpeg_memory != nullptr && g_mpeg_memory->contains(0x08D14F10u, 16u)) {
-        const std::uint32_t manager = g_mpeg_memory->load32(0x08D14F10u);
-        const std::uint32_t pump = g_mpeg_memory->load32(0x08D14F14u);
-        const std::uint32_t fade = g_mpeg_memory->load32(0x08D14F18u);
+    if (movie_memory != nullptr && movie_memory->contains(0x08D14F10u, 16u)) {
+        const std::uint32_t manager = movie_memory->load32(0x08D14F10u);
+        const std::uint32_t pump = movie_memory->load32(0x08D14F14u);
+        const std::uint32_t fade = movie_memory->load32(0x08D14F18u);
         std::cerr << "[tow2] managers queue=" << psprecomp::hex32(manager)
                   << " pump=" << psprecomp::hex32(pump)
                   << " fade=" << psprecomp::hex32(fade);
         if (manager != 0u &&
-            g_mpeg_memory->contains(manager + 520u, 0x30u)) {
+            movie_memory->contains(manager + 520u, 0x30u)) {
             const std::uint32_t queue = manager + 520u;
             std::cerr << " queue_head="
-                      << psprecomp::hex32(g_mpeg_memory->load32(queue + 0x24u))
+                      << psprecomp::hex32(movie_memory->load32(queue + 0x24u))
                       << " queue_tail="
-                      << psprecomp::hex32(g_mpeg_memory->load32(queue + 0x28u));
+                      << psprecomp::hex32(movie_memory->load32(queue + 0x28u));
         }
         std::cerr << "\n";
     }
@@ -4856,115 +4253,115 @@ void report_threads() {
                       << " ra=" << psprecomp::hex32(event.ra) << "\n";
         }
     }
-    if (g_mpeg_memory != nullptr &&
-        std::getenv("PSPRECOMP_TOW2_VFS_DUMP") != nullptr) {
+    if (movie_memory != nullptr &&
+        tow2::env_present("PSPRECOMP_TOW2_VFS_DUMP")) {
         for (const std::uint32_t base : {0x08D4F0C0u, 0x08D4F120u}) {
-            if (!g_mpeg_memory->contains(base, 0x260u)) continue;
+            if (!movie_memory->contains(base, 0x260u)) continue;
             std::cerr << "[tow2-vfs] base=" << psprecomp::hex32(base)
-                      << " head=" << psprecomp::hex32(g_mpeg_memory->load32(base))
+                      << " head=" << psprecomp::hex32(movie_memory->load32(base))
                       << " sentinel=" << psprecomp::hex32(base + 4u)
                       << " sema="
-                      << psprecomp::hex32(g_mpeg_memory->load32(base + 56u))
+                      << psprecomp::hex32(movie_memory->load32(base + 56u))
                       << " lock="
-                      << psprecomp::hex32(g_mpeg_memory->load32(base + 576u))
+                      << psprecomp::hex32(movie_memory->load32(base + 576u))
                       << "\n";
         }
     }
-    if (g_mpeg_memory != nullptr &&
-        std::getenv("PSPRECOMP_TOW2_TITLE_VTABLE") != nullptr &&
-        g_title_object != 0u &&
-        g_mpeg_memory->contains(g_title_object + 12036u, 4u)) {
-        const std::uint32_t container = g_title_object + 12032u;
-        const std::uint32_t vtable = g_mpeg_memory->load32(container);
+    if (movie_memory != nullptr &&
+        tow2::env_present("PSPRECOMP_TOW2_TITLE_VTABLE") &&
+        features::title_screen::title_object() != 0u &&
+        movie_memory->contains(features::title_screen::title_object() + 12036u, 4u)) {
+        const std::uint32_t container = features::title_screen::title_object() + 12032u;
+        const std::uint32_t vtable = movie_memory->load32(container);
         std::cerr << "[tow2-vt] final container=" << psprecomp::hex32(container)
                   << " vtable=" << psprecomp::hex32(vtable)
                   << " state="
-                  << psprecomp::hex32(g_mpeg_memory->load32(container + 1228u))
+                  << psprecomp::hex32(movie_memory->load32(container + 1228u))
                   << "\n";
         for (std::uint32_t index = 0;
              index < 32u && vtable != 0u &&
-             g_mpeg_memory->contains(vtable + index * 4u, 4u); ++index) {
+             movie_memory->contains(vtable + index * 4u, 4u); ++index) {
             std::cerr << "[tow2-vt] +" << index * 4u << " = "
                       << psprecomp::hex32(
-                             g_mpeg_memory->load32(vtable + index * 4u))
+                             movie_memory->load32(vtable + index * 4u))
                       << "\n";
         }
     }
-    if (g_mpeg_memory != nullptr &&
-        std::getenv("PSPRECOMP_TOW2_TITLE_VTABLE") != nullptr &&
+    if (movie_memory != nullptr &&
+        tow2::env_present("PSPRECOMP_TOW2_TITLE_VTABLE") &&
         g_asset_owner != 0u) {
         const std::uint32_t owner = g_asset_owner;
         const std::uint32_t container = owner + 12032u;
         std::cerr << "[tow2-owner] owner=" << psprecomp::hex32(owner)
                   << " vtable=" << psprecomp::hex32(
-                         g_mpeg_memory->load32(owner))
+                         movie_memory->load32(owner))
                   << "\n";
-        if (g_mpeg_memory->contains(container, 1300u)) {
-            const std::uint32_t cvtable = g_mpeg_memory->load32(container);
+        if (movie_memory->contains(container, 1300u)) {
+            const std::uint32_t cvtable = movie_memory->load32(container);
             std::cerr << "[tow2-owner] container="
                       << psprecomp::hex32(container)
                       << " vtable=" << psprecomp::hex32(cvtable)
                       << " state="
                       << psprecomp::hex32(
-                             g_mpeg_memory->load32(container + 1228u))
+                             movie_memory->load32(container + 1228u))
                       << " b1232="
                       << static_cast<unsigned>(
-                             g_mpeg_memory->load8(container + 1232u))
+                             movie_memory->load8(container + 1232u))
                       << " b1233="
                       << static_cast<unsigned>(
-                             g_mpeg_memory->load8(container + 1233u))
+                             movie_memory->load8(container + 1233u))
                       << " p560="
                       << psprecomp::hex32(
-                             g_mpeg_memory->load32(container + 560u))
+                             movie_memory->load32(container + 560u))
                       << " p568="
                       << psprecomp::hex32(
-                             g_mpeg_memory->load32(container + 568u))
+                             movie_memory->load32(container + 568u))
                       << "\n";
             for (std::uint32_t index = 0;
                  index < 24u && cvtable != 0u &&
-                 g_mpeg_memory->contains(cvtable + index * 4u, 4u); ++index) {
+                 movie_memory->contains(cvtable + index * 4u, 4u); ++index) {
                 std::cerr << "[tow2-owner] +" << index * 4u << " = "
                           << psprecomp::hex32(
-                                 g_mpeg_memory->load32(cvtable + index * 4u))
+                                 movie_memory->load32(cvtable + index * 4u))
                           << "\n";
             }
         }
     }
-    if (g_mpeg_memory != nullptr &&
-        std::getenv("PSPRECOMP_TOW2_FIND_CONTAINER") != nullptr) {
+    if (movie_memory != nullptr &&
+        tow2::env_present("PSPRECOMP_TOW2_FIND_CONTAINER")) {
         constexpr std::uint32_t kAssetContainerVtable = 0x08C44B08u;
         for (std::uint32_t address = 0x08D15000u; address < 0x0A000000u;
              address += 4u) {
-            if (!g_mpeg_memory->contains(address, 4u)) continue;
-            if (g_mpeg_memory->load32(address) != kAssetContainerVtable) continue;
+            if (!movie_memory->contains(address, 4u)) continue;
+            if (movie_memory->load32(address) != kAssetContainerVtable) continue;
             const std::uint32_t container = address;
             const std::uint32_t owner = address - 12032u;
             std::cerr << "[tow2-container] at=" << psprecomp::hex32(container)
                       << " owner=" << psprecomp::hex32(owner)
                       << " state="
                       << psprecomp::hex32(
-                             g_mpeg_memory->load32(container + 1228u))
+                             movie_memory->load32(container + 1228u))
                       << " b1232="
                       << static_cast<unsigned>(
-                             g_mpeg_memory->load8(container + 1232u))
+                             movie_memory->load8(container + 1232u))
                       << " b1233="
                       << static_cast<unsigned>(
-                             g_mpeg_memory->load8(container + 1233u))
+                             movie_memory->load8(container + 1233u))
                       << " p1224="
                       << psprecomp::hex32(
-                             g_mpeg_memory->load32(container + 1224u))
+                             movie_memory->load32(container + 1224u))
                       << "\n";
             for (std::uint32_t index = 0; index < 32u; ++index) {
                 std::cerr << "[tow2-container] +" << index * 4u << " = "
-                          << psprecomp::hex32(g_mpeg_memory->load32(
+                          << psprecomp::hex32(movie_memory->load32(
                                  kAssetContainerVtable + index * 4u))
                           << "\n";
             }
             break;
         }
     }
-    if (g_mpeg_memory != nullptr &&
-        std::getenv("PSPRECOMP_TOW2_PPT_SCAN") != nullptr) {
+    if (movie_memory != nullptr &&
+        tow2::env_present("PSPRECOMP_TOW2_PPT_SCAN")) {
         struct Pattern {
             const char *name;
             std::uint32_t word0;
@@ -4980,9 +4377,9 @@ void report_threads() {
             int hits = 0;
             for (std::uint32_t address = 0x08800000u; address < 0x0A000000u;
                  address += 4u) {
-                if (!g_mpeg_memory->contains(address + 8u, 8u)) break;
-                if (g_mpeg_memory->load32(address) != pattern.word0) continue;
-                if (g_mpeg_memory->load32(address + 4u) != pattern.word1) continue;
+                if (!movie_memory->contains(address + 8u, 8u)) break;
+                if (movie_memory->load32(address) != pattern.word0) continue;
+                if (movie_memory->load32(address + 4u) != pattern.word1) continue;
                 std::cerr << "[tow2-ppt] found " << pattern.name << " at "
                           << psprecomp::hex32(address) << "\n";
                 if (++hits >= 6) break;
@@ -5017,7 +4414,7 @@ void report_threads() {
                   << "\" pattern=" << psprecomp::hex32(flag.pattern)
                   << " waiters=" << flag.waiters.size() << "\n";
     }
-    report_movie_state();
+    features::intro_movie::report_state();
 }
 
 // Diagnostic guard for the game's free() (0x08A7680C), which is the generated
@@ -5028,7 +4425,7 @@ void report_threads() {
 // faulting so the caller can be traced further.
 void free_guard(psprecomp::Runtime &runtime, psprecomp::AllegrexContext &ctx) {
     static const bool skip_invalid =
-        std::getenv("PSPRECOMP_TOW2_SKIP_INVALID_FREE") != nullptr;
+        tow2::env_present("PSPRECOMP_TOW2_SKIP_INVALID_FREE");
     static std::uint64_t skipped = 0;
     const std::uint32_t pointer = ctx.gpr[4];
     const bool header_ok =
@@ -5097,133 +4494,6 @@ void asset_start_trace(psprecomp::Runtime &runtime,
     recomp_unit_0301_entry(runtime, ctx, 372u, view);
 }
 
-// Deterministic host pad mask: physical window keys plus the optional pad
-// script and the legacy periodic Start+Cross helper. Shared by the sceCtrl
-// HLE and the present-time traces so they report the same value.
-std::uint32_t injected_pad_mask() {
-    std::uint32_t buttons = window_buttons();
-    // Deterministic pad script: "time_us:mask[:hold_us],...".
-    // Times and masks accept decimal or 0x-prefixed values.
-    if (const char *script_text = std::getenv("PSPRECOMP_TOW2_PAD_SCRIPT");
-        script_text != nullptr && *script_text != '\0') {
-        struct PadEvent {
-            std::uint64_t time_us{};
-            std::uint32_t mask{};
-            std::uint64_t hold_us{250000u};
-        };
-        static bool loaded = false;
-        static std::vector<PadEvent> events;
-        if (!loaded) {
-            loaded = true;
-            const char *cursor = script_text;
-            while (*cursor != '\0') {
-                while (*cursor == ',' || *cursor == ' ' || *cursor == '\n')
-                    ++cursor;
-                if (*cursor == '\0') break;
-                char *end = nullptr;
-                const unsigned long long time_value =
-                    std::strtoull(cursor, &end, 0);
-                if (end == cursor) break;
-                cursor = end;
-                if (*cursor != ':') break;
-                ++cursor;
-                const unsigned long long mask_value =
-                    std::strtoull(cursor, &end, 0);
-                if (end == cursor) break;
-                cursor = end;
-                PadEvent event;
-                event.time_us = time_value;
-                event.mask = static_cast<std::uint32_t>(mask_value);
-                if (*cursor == ':') {
-                    ++cursor;
-                    const unsigned long long hold_value =
-                        std::strtoull(cursor, &end, 0);
-                    if (end != cursor && hold_value != 0u)
-                        event.hold_us = hold_value;
-                    cursor = end;
-                }
-                events.push_back(event);
-                while (*cursor != '\0' && *cursor != ',') ++cursor;
-            }
-        }
-        for (const PadEvent &event : events) {
-            if (g_scheduler.now_us >= event.time_us &&
-                g_scheduler.now_us < event.time_us + event.hold_us)
-                buttons |= event.mask;
-        }
-    }
-    if (std::getenv("PSPRECOMP_TOW2_PRESS_START") != nullptr) {
-        // Press Start+Cross for 250 ms every 2 s of guest time.
-        if ((g_scheduler.now_us % 2000000u) < 250000u) buttons |= 0x4008u;
-    }
-    return buttons;
-}
-
-// Deterministic analog-stick script: "time_us:lx:ly[:hold_us],...".
-// lx/ly are 0..255; 0x80 is center. Y grows downward (0x00 up, 0xFF down).
-std::uint32_t injected_analog() {
-    std::uint32_t value = 0x80808080u;
-    const char *script_text = std::getenv("PSPRECOMP_TOW2_PAD_ANALOG");
-    if (script_text == nullptr || *script_text == '\0') return value;
-    struct AnalogEvent {
-        std::uint64_t time_us{};
-        std::uint32_t lx{0x80u};
-        std::uint32_t ly{0x80u};
-        std::uint64_t hold_us{250000u};
-    };
-    static bool loaded = false;
-    static std::vector<AnalogEvent> events;
-    if (!loaded) {
-        loaded = true;
-        const char *cursor = script_text;
-        while (*cursor != '\0') {
-            while (*cursor == ',' || *cursor == ' ' || *cursor == '\n')
-                ++cursor;
-            if (*cursor == '\0') break;
-            char *end = nullptr;
-            const unsigned long long time_value =
-                std::strtoull(cursor, &end, 0);
-            if (end == cursor) break;
-            cursor = end;
-            if (*cursor != ':') break;
-            ++cursor;
-            const unsigned long long lx_value =
-                std::strtoull(cursor, &end, 0);
-            if (end == cursor) break;
-            cursor = end;
-            if (*cursor != ':') break;
-            ++cursor;
-            const unsigned long long ly_value =
-                std::strtoull(cursor, &end, 0);
-            if (end == cursor) break;
-            cursor = end;
-            AnalogEvent event;
-            event.time_us = time_value;
-            event.lx = static_cast<std::uint32_t>(lx_value);
-            event.ly = static_cast<std::uint32_t>(ly_value);
-            if (*cursor == ':') {
-                ++cursor;
-                const unsigned long long hold_value =
-                    std::strtoull(cursor, &end, 0);
-                if (end != cursor && hold_value != 0u)
-                    event.hold_us = hold_value;
-                cursor = end;
-            }
-            events.push_back(event);
-            while (*cursor != '\0' && *cursor != ',') ++cursor;
-        }
-    }
-    for (const AnalogEvent &event : events) {
-        if (g_scheduler.now_us >= event.time_us &&
-            g_scheduler.now_us < event.time_us + event.hold_us) {
-            value = (event.lx & 0xFFu) |
-                    ((event.ly & 0xFFu) << 8) |
-                    (0x80u << 16) | (0x80u << 24);
-        }
-    }
-    return value;
-}
-
 // Snapshot a guest region at one guest time and print the 32-bit words that
 // changed by a later guest time. Used to locate the class-grid selection
 // fields without relying on a matching Ghidra build.
@@ -5241,7 +4511,7 @@ void mem_diff_present(psprecomp::Runtime &runtime) {
 
     if (!parsed) {
         parsed = true;
-        const char *text = std::getenv("PSPRECOMP_TOW2_MEM_DIFF");
+        const char *text = tow2::env_value("PSPRECOMP_TOW2_MEM_DIFF");
         if (text != nullptr && *text != '\0') {
             unsigned long long start = 0u;
             unsigned long long end = 0u;
@@ -5279,7 +4549,7 @@ void mem_diff_present(psprecomp::Runtime &runtime) {
                   << " frame=" << g_present_count
                   << " addr=" << psprecomp::hex32(address)
                   << " len=" << length
-                  << " pad=" << psprecomp::hex32(injected_pad_mask()) << "\n";
+                  << " pad=" << psprecomp::hex32(features::pad_input::injected_pad_mask(g_scheduler.now_us)) << "\n";
         return;
     }
     if (g_scheduler.now_us < end_us) return;
@@ -5304,7 +4574,7 @@ void mem_diff_present(psprecomp::Runtime &runtime) {
               << " frame=" << g_present_count
               << " changed_words=" << changes
               << " logged=" << logged
-              << " pad=" << psprecomp::hex32(injected_pad_mask()) << "\n";
+              << " pad=" << psprecomp::hex32(features::pad_input::injected_pad_mask(g_scheduler.now_us)) << "\n";
 }
 
 // Probe a guest global that holds the input-state pointer and log its cached
@@ -5320,7 +4590,7 @@ void input_state_present(psprecomp::Runtime &runtime) {
 
     if (!parsed) {
         parsed = true;
-        const char *text = std::getenv("PSPRECOMP_TOW2_INPUT_STATE");
+        const char *text = tow2::env_value("PSPRECOMP_TOW2_INPUT_STATE");
         if (text != nullptr && *text != '\0') {
             enabled = true;
             global = 0x08B1F42Cu;
@@ -5361,7 +4631,7 @@ void watch32_present(psprecomp::Runtime &runtime) {
     static std::vector<std::uint32_t> last;
     if (!parsed) {
         parsed = true;
-        const char *text = std::getenv("PSPRECOMP_TOW2_WATCH32");
+        const char *text = tow2::env_value("PSPRECOMP_TOW2_WATCH32");
         if (text != nullptr && *text != '\0') {
             const char *cursor = text;
             while (*cursor != '\0') {
@@ -5402,7 +4672,7 @@ void scan_word_present(psprecomp::Runtime &runtime) {
     static std::vector<std::uint32_t> targets;
     if (!parsed) {
         parsed = true;
-        if (const char *text = std::getenv("PSPRECOMP_TOW2_SCAN_WORD_AT");
+        if (const char *text = tow2::env_value("PSPRECOMP_TOW2_SCAN_WORD_AT");
             text != nullptr && *text != '\0') {
             const char *cursor = text;
             while (*cursor != '\0') {
@@ -5416,7 +4686,7 @@ void scan_word_present(psprecomp::Runtime &runtime) {
                 cursor = end;
             }
         }
-        if (const char *at_text = std::getenv("PSPRECOMP_TOW2_SCAN_WORD_AT_US"))
+        if (const char *at_text = tow2::env_value("PSPRECOMP_TOW2_SCAN_WORD_AT_US"))
             at_us = std::strtoull(at_text, nullptr, 0);
         done = targets.empty();
     }
@@ -5459,7 +4729,7 @@ void dump_at_present(psprecomp::Runtime &runtime) {
     static bool all_done = false;
     if (!parsed) {
         parsed = true;
-        const char *text = std::getenv("PSPRECOMP_TOW2_DUMP_AT");
+        const char *text = tow2::env_value("PSPRECOMP_TOW2_DUMP_AT");
         if (text != nullptr && *text != '\0') {
             const char *cursor = text;
             while (*cursor != '\0') {
@@ -5533,8 +4803,8 @@ void charmake_wait_pump(psprecomp::Runtime &runtime,
     // s0 = the wait object and polls [s0+3168]. Once the 2.8 MB archive read
     // has landed, clear the loading bit so the setup can continue.
     const bool completion_enabled =
-        std::getenv("PSPRECOMP_TOW2_CHARMAKE_WAIT") == nullptr ||
-        std::getenv("PSPRECOMP_TOW2_CHARMAKE_COMPLETE") != nullptr;
+        !tow2::env_present("PSPRECOMP_TOW2_CHARMAKE_WAIT") ||
+        tow2::env_present("PSPRECOMP_TOW2_CHARMAKE_COMPLETE");
     if (completion_enabled && ra == 0x089FB498u &&
         g_charmake_archive_loaded) {
         const std::uint32_t object = ctx.gpr[16];
@@ -5551,7 +4821,7 @@ void charmake_wait_pump(psprecomp::Runtime &runtime,
             }
         }
     }
-    if (std::getenv("PSPRECOMP_TOW2_MENU_DIAG") != nullptr &&
+    if (tow2::env_present("PSPRECOMP_TOW2_MENU_DIAG") &&
         ra == 0x089F5F50u) {
         static std::uint32_t last_buttons = 0xFFFFFFFFu;
         std::uint32_t buttons = 0u;
@@ -5586,7 +4856,7 @@ void charmake_wait_pump(psprecomp::Runtime &runtime,
             last_buttons = buttons;
         }
     }
-    if (std::getenv("PSPRECOMP_TOW2_CHARMAKE_WAIT_TRACE") != nullptr &&
+    if (tow2::env_present("PSPRECOMP_TOW2_CHARMAKE_WAIT_TRACE") &&
         ra == 0x089F5F50u) {
         static std::uint32_t last_state = 0xFFFFFFFFu;
         const std::uint32_t manager = ctx.gpr[20];
@@ -5645,54 +4915,6 @@ void charmake_open_trace(psprecomp::Runtime &runtime,
               << " t_us=" << g_scheduler.now_us << "\n";
 }
 
-// Trace the shared button-state getter used by the menus.
-//   sceInputGet(manager, index) -> [manager + index*4 + 4]
-void input_get_trace(psprecomp::Runtime &runtime,
-                     psprecomp::AllegrexContext &ctx) {
-    const std::uint32_t manager = ctx.gpr[4];
-    const std::uint32_t index = ctx.gpr[5];
-    const std::uint32_t caller = ctx.gpr[31];
-    const std::uint32_t caller_object = ctx.gpr[16];
-    auto view = runtime.memory().aot_fast_view();
-    recomp_unit_0302_entry(runtime, ctx, 348u, view);
-    static std::uint32_t last_mask = 0xFFFFFFFFu;
-    const std::uint32_t mask = ctx.gpr[2];
-    if (mask != last_mask) {
-        std::cerr << "[tow2-input-get] mgr=" << psprecomp::hex32(manager)
-                  << " index=" << index
-                  << " mask=" << psprecomp::hex32(mask)
-                  << " ra=" << psprecomp::hex32(caller)
-                  << " t_us=" << g_scheduler.now_us << "\n";
-        last_mask = mask;
-    }
-    // Field UI object: watch the message-window state on confirm/start.
-    if ((caller == 0x08968E3Cu || caller == 0x08969234u) &&
-        (mask & 0x2008u) != 0u) {
-        const std::uint32_t object = caller_object;
-        std::uint32_t fields[8]{};
-        if (object != 0u) {
-            static constexpr std::uint32_t offsets[8] = {
-                276u, 292u, 301u, 304u, 308u, 328u, 1796u, 1953u};
-            for (std::uint32_t index2 = 0u; index2 < 8u; ++index2) {
-                const std::uint32_t address = object + offsets[index2];
-                if (runtime.memory().contains(address, 4u))
-                    fields[index2] = runtime.memory().load32(address);
-            }
-        }
-        std::cerr << "[tow2-field-ui] mask=" << psprecomp::hex32(mask)
-                  << " obj=" << psprecomp::hex32(object)
-                  << " +276=" << psprecomp::hex32(fields[0])
-                  << " +292=" << psprecomp::hex32(fields[1])
-                  << " +301=" << psprecomp::hex32(fields[2] & 0xFFu)
-                  << " +304=" << psprecomp::hex32(fields[3])
-                  << " +308=" << psprecomp::hex32(fields[4] & 0xFFu)
-                  << " +328=" << psprecomp::hex32(fields[5])
-                  << " +1796=" << psprecomp::hex32(fields[6])
-                  << " +1953=" << psprecomp::hex32(fields[7] & 0xFFu)
-                  << " t_us=" << g_scheduler.now_us << "\n";
-    }
-}
-
 // Capture the charmake confirm's 25520-byte character allocation.
 void character_alloc_trace(psprecomp::Runtime &runtime,
                            psprecomp::AllegrexContext &ctx) {
@@ -5729,21 +4951,20 @@ void sndp_stub_trace(psprecomp::Runtime &runtime, psprecomp::AllegrexContext &ct
 }
 
 void register_overrides(psprecomp::Runtime &runtime) {
-    if (std::getenv("PSPRECOMP_TOW2_INPUT_GET_DIAG") != nullptr) {
-        runtime.register_function(0x08A61D94u, &input_get_trace,
-                                  "tow2_input_get_trace");
-    }
-    if (std::getenv("PSPRECOMP_TOW2_FIELD_CONTROL") != nullptr) {
+    // Scripted pad/analog input and the opt-in menu button-state trace.
+    features::pad_input::register_overrides(runtime,
+                                            [] { return g_scheduler.now_us; });
+    if (tow2::env_present("PSPRECOMP_TOW2_FIELD_CONTROL")) {
         runtime.register_function(0x08A76974u, &character_alloc_trace,
                                   "tow2_character_alloc_trace");
     }
-    if (std::getenv("PSPRECOMP_TOW2_CHARMAKE_WAIT") == nullptr ||
-        std::getenv("PSPRECOMP_TOW2_CHARMAKE_COMPLETE") != nullptr ||
-        std::getenv("PSPRECOMP_TOW2_CHARMAKE_WAIT_TRACE") != nullptr) {
+    if (!tow2::env_present("PSPRECOMP_TOW2_CHARMAKE_WAIT") ||
+        tow2::env_present("PSPRECOMP_TOW2_CHARMAKE_COMPLETE") ||
+        tow2::env_present("PSPRECOMP_TOW2_CHARMAKE_WAIT_TRACE")) {
         runtime.register_function(0x08A703D8u, &charmake_wait_pump,
                                   "tow2_charmake_wait_pump");
     }
-    if (std::getenv("PSPRECOMP_TOW2_CHARMAKE_WAIT_TRACE") != nullptr) {
+    if (tow2::env_present("PSPRECOMP_TOW2_CHARMAKE_WAIT_TRACE")) {
         runtime.register_function(0x08A6FEC0u, &charmake_wait_state,
                                   "tow2_charmake_wait_state");
         runtime.register_function(0x08A4ADF8u, &charmake_sound_trace,
@@ -5751,59 +4972,125 @@ void register_overrides(psprecomp::Runtime &runtime) {
         runtime.register_function(0x08A599C0u, &charmake_open_trace,
                                   "tow2_charmake_open_trace");
     }
-    if (std::getenv("PSPRECOMP_TOW2_SKIP_INVALID_FREE") != nullptr) {
+    if (tow2::env_present("PSPRECOMP_TOW2_SKIP_INVALID_FREE")) {
         runtime.register_function(0x08A7680Cu, &free_guard,
                                   "tow2_free_guard");
     }
-    if (std::getenv("PSPRECOMP_TOW2_TRACE_ASSET_START") != nullptr) {
+    if (tow2::env_present("PSPRECOMP_TOW2_TRACE_ASSET_START")) {
         runtime.register_function(0x08A5FA28u, &asset_start_trace,
                                   "tow2_asset_start_trace");
     }
-    if (std::getenv("PSPRECOMP_TOW2_SNDP_STUB_DIAG") != nullptr) {
+    if (tow2::env_present("PSPRECOMP_TOW2_SNDP_STUB_DIAG")) {
         runtime.register_function(0x08AE9C38u, &sndp_stub_trace,
                                   "tow2_sndp_stub_trace");
     }
 }
 
+// ---------------------------------------------------------------------------
+// Title-screen bridge helpers (scheduler side)
+// ---------------------------------------------------------------------------
+
+// Create a guest thread from the scheduler's perspective. The title feature
+// passes only the four create-thread fields; name = null, args = none.
+std::int32_t create_guest_thread(psprecomp::Runtime &runtime,
+                                 std::uint32_t entry,
+                                 std::uint32_t priority,
+                                 std::uint32_t stack_size) {
+    psprecomp::AllegrexContext context{};
+    context.gpr[4] = 0u; // thread name pointer
+    context.gpr[5] = entry;
+    context.gpr[6] = priority;
+    context.gpr[7] = stack_size;
+    context.gpr[8] = 0u; // attributes
+    create_thread(runtime, context);
+    return static_cast<std::int32_t>(context.gpr[2]);
+}
+
+// Start a created thread with no argument block.
+void start_guest_thread(psprecomp::Runtime &runtime, std::int32_t uid) {
+    psprecomp::AllegrexContext context{};
+    context.gpr[4] = static_cast<std::uint32_t>(uid);
+    context.gpr[5] = 0u; // arg size
+    context.gpr[6] = 0u; // arg pointer
+    start_thread(runtime, context);
+}
+
+// Park user_main while the title mount thread completes its work. The
+// title mount thread has priority 17 and must run before user_main (63)
+// resumes through the sleep semaphore.
+void hold_user_main_for_title_mount(psprecomp::Runtime &runtime) {
+    (void)runtime;
+    for (auto &[thread_uid, thread] : g_scheduler.threads) {
+        if (thread.name != "user_main") continue;
+        thread.state = ThreadState::Delayed;
+        thread.delay_until_us = std::numeric_limits<std::uint64_t>::max();
+        thread.delay_sequence = g_scheduler.next_sequence++;
+        g_scheduler.ready.erase(
+            std::remove_if(
+                g_scheduler.ready.begin(), g_scheduler.ready.end(),
+                [thread_uid = thread_uid](const ReadyEntry &entry) {
+                    return entry.uid == thread_uid;
+                }),
+            g_scheduler.ready.end());
+        std::cerr << "[tow2-sched] held user_main uid="
+                  << thread_uid << " until mount completes\n";
+    }
+}
+
+// Allocate and zero a 0x40-byte GE context scratch block from the partition
+// arena and publish it at 0x08D03100. Only runs when the descriptor area at
+// 0x08D030D0 is mapped.
+void seed_title_ge_context(psprecomp::Runtime &runtime) {
+    if (!runtime.memory().contains(0x08D030D0u, 0x34u)) return;
+    const std::uint32_t scratch =
+        (g_partitions.next_address + 0xFFu) & ~0xFFu;
+    if (scratch + 0x40u > g_scheduler.next_stack_top ||
+        !runtime.memory().contains(scratch, 0x40u)) {
+        return;
+    }
+    for (std::uint32_t off = 0; off < 0x40u; off += 4u) {
+        runtime.memory().store32(scratch + off, 0u);
+    }
+    g_partitions.next_address = scratch + 0x40u;
+    runtime.memory().store32(0x08D03100u, scratch);
+    std::cerr << "[tow2-title] seeded GE context="
+              << psprecomp::hex32(scratch) << "\n";
+}
+
+// Arm the one-shot container-drive diagnostic polled by scene_caller_hook.
+void arm_container_drive_probe() {
+    g_drive_container_countdown = 20000;
+}
+
 void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
-    g_mpeg_memory = &runtime.memory();
-    if (std::getenv("PSPRECOMP_TOW2_SCENE_WATCH") != nullptr ||
-        std::getenv("PSPRECOMP_TOW2_SCENE_TRACE") != nullptr ||
-        std::getenv("PSPRECOMP_TOW2_TRACE_PCS") != nullptr ||
-        std::getenv("PSPRECOMP_TOW2_TRACE_RET") != nullptr ||
-        std::getenv("PSPRECOMP_TOW2_TRACE_UID") != nullptr ||
-        std::getenv("PSPRECOMP_TOW2_TRACE_RA") != nullptr ||
-        std::getenv("PSPRECOMP_TOW2_TRACE_A0") != nullptr) {
+    if (tow2::env_present("PSPRECOMP_TOW2_SCENE_WATCH") ||
+        tow2::env_present("PSPRECOMP_TOW2_SCENE_TRACE") ||
+        tow2::env_present("PSPRECOMP_TOW2_TRACE_PCS") ||
+        tow2::env_present("PSPRECOMP_TOW2_TRACE_RET") ||
+        tow2::env_present("PSPRECOMP_TOW2_TRACE_UID") ||
+        tow2::env_present("PSPRECOMP_TOW2_TRACE_RA") ||
+        tow2::env_present("PSPRECOMP_TOW2_TRACE_A0")) {
         psprecomp::set_runtime_pre_dispatch_hook(&scene_caller_hook);
-        if (std::getenv("PSPRECOMP_TOW2_SCENE_WATCH") != nullptr ||
-            std::getenv("PSPRECOMP_TOW2_SCENE_TRACE") != nullptr ||
-            std::getenv("PSPRECOMP_TOW2_TRACE_RET") != nullptr)
+        if (tow2::env_present("PSPRECOMP_TOW2_SCENE_WATCH") ||
+            tow2::env_present("PSPRECOMP_TOW2_SCENE_TRACE") ||
+            tow2::env_present("PSPRECOMP_TOW2_TRACE_RET"))
             psprecomp::set_runtime_post_dispatch_hook(&scene_watch_hook);
     }
-    if (std::getenv("PSPRECOMP_TOW2_TRACE_RET") != nullptr)
+    if (tow2::env_present("PSPRECOMP_TOW2_TRACE_RET"))
         psprecomp::set_runtime_post_chained_call_hook(&chained_call_return_hook);
-    if (std::getenv("PSPRECOMP_TOW2_TRACE_PCS") != nullptr ||
-        std::getenv("PSPRECOMP_TOW2_TRACE_CHAIN_FROM") != nullptr)
+    if (tow2::env_present("PSPRECOMP_TOW2_TRACE_PCS") ||
+        tow2::env_present("PSPRECOMP_TOW2_TRACE_CHAIN_FROM"))
         psprecomp::set_runtime_pre_chained_call_hook(&chained_call_pre_hook);
-    if (std::getenv("PSPRECOMP_TOW2_TITLE_TRIGGER") != nullptr) {
-        runtime.register_function(kTitleCreatorThread,
-                                  &title_creator_thread_entry,
-                                  "tow2_title_creator_thread");
-        runtime.register_function(kTitleStateThread,
-                                  &title_state_thread_entry,
-                                  "tow2_title_state_thread");
-        runtime.register_function(kTitleThreadCreator,
-                                  &title_thread_creator_entry,
-                                  "tow2_title_thread_creator");
-        runtime.register_function(kTitleState2Thread,
-                                  &title_state2_thread_entry,
-                                  "tow2_title_state2_thread");
-        if (std::getenv("PSPRECOMP_TOW2_GE_DRAW_STUB") != nullptr) {
-            runtime.register_function(0x08A76ED8u, &ge_draw_stub,
-                                      "tow2_ge_draw_stub");
-        }
-    }
-    if (std::getenv("PSPRECOMP_TOW2_EXIT_DIAG") != nullptr) {
+    // Title screen: reserved thread entries, GE draw stub and the
+    // movie-ended handoff live in features/tow2_title_screen.cpp.
+    features::title_screen::KernelBridge title_bridge;
+    title_bridge.create_thread = &create_guest_thread;
+    title_bridge.start_thread = &start_guest_thread;
+    title_bridge.hold_user_main = &hold_user_main_for_title_mount;
+    title_bridge.seed_ge_context = &seed_title_ge_context;
+    title_bridge.arm_container_drive_probe = &arm_container_drive_probe;
+    features::title_screen::register_hle(runtime, title_bridge);
+    if (tow2::env_present("PSPRECOMP_TOW2_EXIT_DIAG")) {
         std::atexit([] {
             std::cerr << "[tow2-exit] t_us=" << g_scheduler.now_us
                       << " presents=" << g_present_count << "\n";
@@ -5812,7 +5099,7 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
     g_partitions = PartitionTable{};
     g_partitions.next_address = (user_arena_start + 0xFFu) & ~0xFFu;
     g_module_end = user_arena_start;
-    if (std::getenv("PSPRECOMP_TOW2_SCAN_POINTERS") != nullptr) {
+    if (tow2::env_present("PSPRECOMP_TOW2_SCAN_POINTERS")) {
         const std::array<std::uint32_t, 10> targets{
             0x088206D8u, 0x0896FEC4u, 0x08970A00u, 0x0881F5B0u, 0x08817298u,
             0x08813874u, 0x08814848u, 0x08817AD0u, 0x08814460u, 0x08818FB4u};
@@ -5847,7 +5134,7 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
             std::cerr << "\n";
         }
     }
-    if (const char *scan_text = std::getenv("PSPRECOMP_TOW2_SCAN_WORD");
+    if (const char *scan_text = tow2::env_value("PSPRECOMP_TOW2_SCAN_WORD");
         scan_text != nullptr && *scan_text != '\0') {
         std::vector<std::uint32_t> targets;
         const char *cursor = scan_text;
@@ -6151,13 +5438,13 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
             // handoff, so boot is unaffected. This keeps it runnable (priority
             // 17) and prevents the scheduler from resuming user_main (63)
             // before the mount and its asset dispatch have run.
-            if (g_mount_thread_uid >= 0 &&
-                g_scheduler.current_uid == g_mount_thread_uid &&
-                std::getenv("PSPRECOMP_TOW2_MOUNT_SPIN") != nullptr) {
+            if (features::title_screen::mount_thread_uid() >= 0 &&
+                g_scheduler.current_uid == features::title_screen::mount_thread_uid() &&
+                tow2::env_present("PSPRECOMP_TOW2_MOUNT_SPIN")) {
                 ctx.set_gpr(2, 0u);
                 return;
             }
-            if (std::getenv("PSPRECOMP_TOW2_SLEEP_CB_NOW") != nullptr) {
+            if (tow2::env_present("PSPRECOMP_TOW2_SLEEP_CB_NOW")) {
                 delay_current_thread(rt, ctx, 1000u);
                 return;
             }
@@ -6168,7 +5455,7 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
             // frame-paced source is the vblank tick. Model that wakeup here;
             // other SleepThreadCB users keep true indefinite-sleep semantics.
             if (ctx.gpr[31] == 0x08A70420u &&
-                std::getenv("PSPRECOMP_TOW2_SLEEP_CB_INFINITE") == nullptr) {
+                !tow2::env_present("PSPRECOMP_TOW2_SLEEP_CB_INFINITE")) {
                 delay_current_thread(rt, ctx, 16683u);
                 return;
             }
@@ -6296,47 +5583,19 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
             ctx.set_gpr(2, 0u);
         });
 
-    runtime.register_hle("sceDmac", 0x617F3FE6u, // sceDmacMemcpy
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
-            const std::uint32_t destination = ctx.gpr[4];
-            const std::uint32_t source = ctx.gpr[5];
-            const std::uint32_t size = ctx.gpr[6];
-            if (mpeg_diag()) {
-                std::cerr << "[tow2-mpeg] dma dst=" << psprecomp::hex32(destination)
-                          << " src=" << psprecomp::hex32(source)
-                          << " size=" << size << "\n";
-            }
-            if (size == 0u) {
-                ctx.set_gpr(2, 0u);
-                return;
-            }
-            if (!rt.memory().contains(source, size) ||
-                !rt.memory().contains(destination, size)) {
-                ctx.set_gpr(2, 0x80020005u);
-                return;
-            }
-            std::vector<std::uint8_t> copy(size);
-            rt.memory().copy_out(source, std::span<std::uint8_t>(copy.data(), copy.size()));
-            rt.memory().copy_in(destination,
-                                std::span<const std::uint8_t>(copy.data(), copy.size()));
-            // The movie path writes 512x272 ABGR8888 frames into VRAM before
-            // the GE blits them to the 16-bit display buffer. Until the GE
-            // interpreter is ported, present those movie buffers directly so
-            // the decoded opening movie is visible.
-            if ((destination == 0x04088000u || destination == 0x04110000u) &&
-                size == 557056u) {
-                window_present(rt.memory(), destination, 512u, 3u);
-            }
-            ctx.set_gpr(2, 0u);
-        });
+    // Intro movie: sceDmacMemcpy (movie-frame present) + the full sceMpeg
+    // contract live in features/tow2_intro_movie.cpp.
+    features::intro_movie::Callbacks movie_callbacks;
+    movie_callbacks.present_count = [] {
+        return static_cast<std::uint32_t>(g_present_count);
+    };
+    movie_callbacks.reset_event_flag = [](psprecomp::Runtime &api,
+                                          const std::string &name,
+                                          std::uint32_t pattern) {
+        return reset_named_event_flag(api, name, pattern);
+    };
+    features::intro_movie::register_hle(runtime, movie_callbacks);
 
-    // Minimal MPEG lifecycle contract. The title opens the opening-movie
-    // stream during startup; decoding itself is not part of this profile yet.
-    runtime.register_hle("sceMpeg", 0x682A619Bu, // sceMpegInit
-        [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
-            if (mpeg_diag()) std::cerr << "[tow2-mpeg] init\n";
-            ctx.set_gpr(2, 0u);
-        });
     runtime.register_hle("StdioForUser", 0x172D316Eu, // sceKernelStdout
         [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
             ctx.set_gpr(2, 1u);
@@ -6347,457 +5606,6 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
         });
     runtime.register_hle("StdioForUser", 0xBDBE0D60u, // sceKernelStdin
         [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
-            ctx.set_gpr(2, 0u);
-        });
-    runtime.register_hle("sceMpeg", 0x13407F13u, // sceMpegRingbufferDestruct
-        [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
-            ctx.set_gpr(2, 0u);
-        });
-    runtime.register_hle("sceMpeg", 0x606A4649u, // sceMpegDelete
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
-            if (MpegState *state = mpeg_state_for(rt, ctx.gpr[4]); state != nullptr) {
-                const std::uint32_t address = state->address;
-                const std::uint32_t handle = state->work + 0x30u;
-                g_mpeg_states.erase(address);
-                g_mpeg_states.erase(handle);
-            }
-            if (g_mpeg_player) g_mpeg_player->close();
-            ctx.set_gpr(2, 0u);
-        });
-    runtime.register_hle("sceMpeg", 0x707B7629u, // sceMpegFlushAllStream
-        [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
-            ctx.set_gpr(2, 0u);
-        });
-    runtime.register_hle("sceMpeg", 0x874624D6u, // sceMpegFinish
-        [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
-            if (g_mpeg_player) g_mpeg_player->close();
-            ctx.set_gpr(2, 0u);
-        });
-    runtime.register_hle("sceMpeg", 0xD7A29F46u, // sceMpegRingbufferQueryMemSize
-        [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
-            // One MPEG packet is 2048 bytes plus the 104-byte descriptor.
-            ctx.set_gpr(2, ctx.gpr[4] * 2152u);
-        });
-    runtime.register_hle("sceMpeg", 0xC132E22Fu, // sceMpegQueryMemSize
-        [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
-            // MPEG library 0x0105 and later require 64 KiB of work memory.
-            ctx.set_gpr(2, 0x10000u);
-        });
-    runtime.register_hle("sceMpeg", 0x37295ED8u, // sceMpegRingbufferConstruct
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
-            const std::uint32_t ringbuffer = ctx.gpr[4];
-            const std::uint32_t packets = ctx.gpr[5];
-            const std::uint32_t data = ctx.gpr[6];
-            const std::uint32_t size = ctx.gpr[7];
-            const std::uint32_t callback = ctx.gpr[8];
-            const std::uint32_t callback_arg = ctx.gpr[9];
-            if (mpeg_diag()) {
-                std::cerr << "[tow2-mpeg] ringbuffer-construct ring=" << psprecomp::hex32(ringbuffer)
-                          << " packets=" << packets << " data=" << psprecomp::hex32(data)
-                          << " size=" << size << " cb=" << psprecomp::hex32(callback)
-                          << " arg=" << psprecomp::hex32(callback_arg) << "\n";
-            }
-            if (ringbuffer == 0u || !rt.memory().contains(ringbuffer, 48u)) {
-                ctx.set_gpr(2, 0x80020005u);
-                return;
-            }
-            if (size < packets * 2152u) {
-                ctx.set_gpr(2, 0x80020005u);
-                return;
-            }
-            rt.memory().zero(ringbuffer, 48u);
-            rt.memory().store32(ringbuffer + 0u, packets);
-            rt.memory().store32(ringbuffer + 4u, 0u);
-            rt.memory().store32(ringbuffer + 8u, 0u);
-            rt.memory().store32(ringbuffer + 12u, 0u);
-            rt.memory().store32(ringbuffer + 16u, 2048u);
-            rt.memory().store32(ringbuffer + 20u, data);
-            rt.memory().store32(ringbuffer + 24u, callback);
-            rt.memory().store32(ringbuffer + 28u, callback_arg);
-            rt.memory().store32(ringbuffer + 32u, data + packets * 2048u);
-            rt.memory().store32(ringbuffer + 36u, 0u);
-            rt.memory().store32(ringbuffer + 40u, 0u);
-            rt.memory().store32(ringbuffer + 44u, 0x08DBA950u);
-            ctx.set_gpr(2, 0u);
-        });
-    runtime.register_hle("sceMpeg", 0xD8C5F121u, // sceMpegCreate
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
-            const std::uint32_t mpeg_address = ctx.gpr[4];
-            const std::uint32_t work = ctx.gpr[5];
-            const std::uint32_t size = ctx.gpr[6];
-            const std::uint32_t ringbuffer = ctx.gpr[7];
-            const std::uint32_t frame_width = ctx.gpr[8];
-            if (mpeg_diag()) {
-                std::cerr << "[tow2-mpeg] create mpeg=" << psprecomp::hex32(mpeg_address)
-                          << " work=" << psprecomp::hex32(work) << " size=" << size
-                          << " ring=" << psprecomp::hex32(ringbuffer)
-                          << " width=" << frame_width << " mode=" << ctx.gpr[9]
-                          << " ddr=" << ctx.gpr[10] << "\n";
-            }
-            if (mpeg_address == 0u || work == 0u || size < 0x10000u) {
-                ctx.set_gpr(2, 0x80628002u);
-                return;
-            }
-            const std::uint32_t handle = work + 0x30u;
-            if (!rt.memory().contains(handle, 0x40u)) {
-                ctx.set_gpr(2, 0x80628002u);
-                return;
-            }
-            // The MPEG handle lives in the caller's work buffer.  Store it
-            // back through the caller's handle slot so later calls can find it.
-            rt.memory().store32(mpeg_address, handle);
-            rt.memory().zero(handle, 0x40u);
-            rt.memory().copy_in(handle, std::span<const std::uint8_t>(
-                reinterpret_cast<const std::uint8_t *>("LIBMPEG\0"), 8u));
-            rt.memory().copy_in(handle + 8u, std::span<const std::uint8_t>(
-                reinterpret_cast<const std::uint8_t *>("001\0"), 4u));
-            rt.memory().store32(handle + 12u, 0xFFFFFFFFu);
-            rt.memory().store32(handle + 16u, ringbuffer);
-            const std::uint32_t upper_bound =
-                ringbuffer != 0u && rt.memory().contains(ringbuffer, 48u)
-                    ? rt.memory().load32(ringbuffer + 32u) : 0u;
-            rt.memory().store32(handle + 20u, upper_bound);
-            g_mpeg_video_eof = false;
-            MpegState state{};
-            state.address = mpeg_address;
-            state.work = work;
-            state.ringbuffer = ringbuffer;
-            state.frame_width = frame_width;
-            g_mpeg_states[handle] = state;
-            g_mpeg_states[mpeg_address] = state;
-            if (ringbuffer != 0u && rt.memory().contains(ringbuffer, 48u))
-                rt.memory().store32(ringbuffer + 40u, mpeg_address);
-            ctx.set_gpr(2, 0u);
-        });
-    runtime.register_hle("sceMpeg", 0x21FF80E4u, // sceMpegQueryStreamOffset
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
-            const std::uint32_t buffer = ctx.gpr[5];
-            const std::uint32_t out = ctx.gpr[6];
-            if (mpeg_diag()) {
-                std::cerr << "[tow2-mpeg] query-offset mpeg=" << psprecomp::hex32(ctx.gpr[4])
-                          << " buf=" << psprecomp::hex32(buffer)
-                          << " out=" << psprecomp::hex32(out) << "\n";
-            }
-            if (buffer == 0u || out == 0u ||
-                !rt.memory().contains(buffer, 16u) ||
-                !rt.memory().contains(out, 4u)) {
-                ctx.set_gpr(2, 0x80628002u);
-                return;
-            }
-            if (rt.memory().load32(buffer) != 0x464D5350u) {
-                rt.memory().store32(out, 0u);
-                ctx.set_gpr(2, 0x80628002u);
-                return;
-            }
-            const std::uint32_t offset = byte_swap32(rt.memory().load32(buffer + 8u));
-            rt.memory().store32(out, offset);
-            if (MpegState *state = mpeg_state_for(rt, ctx.gpr[4]); state != nullptr)
-                state->stream_offset = offset;
-            ctx.set_gpr(2, 0u);
-        });
-    runtime.register_hle("sceMpeg", 0x611E9E11u, // sceMpegQueryStreamSize
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
-            const std::uint32_t buffer = ctx.gpr[4];
-            const std::uint32_t out = ctx.gpr[5];
-            if (buffer == 0u || out == 0u ||
-                !rt.memory().contains(buffer, 16u) ||
-                !rt.memory().contains(out, 4u)) {
-                ctx.set_gpr(2, 0x80628002u);
-                return;
-            }
-            if (rt.memory().load32(buffer) != 0x464D5350u) {
-                rt.memory().store32(out, 0u);
-                ctx.set_gpr(2, 0x80628002u);
-                return;
-            }
-            const std::uint32_t size = byte_swap32(rt.memory().load32(buffer + 0x0Cu));
-            rt.memory().store32(out, size);
-            ctx.set_gpr(2, 0u);
-        });
-    runtime.register_hle("sceMpeg", 0xB5F6DC87u, // sceMpegRingbufferAvailableSize
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
-            const std::uint32_t ringbuffer = ctx.gpr[4];
-            if (ringbuffer == 0u || !rt.memory().contains(ringbuffer, 48u)) {
-                ctx.set_gpr(2, 0x80020005u);
-                return;
-            }
-            const std::uint32_t packets = rt.memory().load32(ringbuffer + 0u);
-            const std::uint32_t used = rt.memory().load32(ringbuffer + 12u);
-            ctx.set_gpr(2, packets > used ? packets - used : 0u);
-        });
-    runtime.register_hle("sceMpeg", 0x42560F23u, // sceMpegRegistStream
-        [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
-            static std::uint32_t next_stream = 1u;
-            if (mpeg_diag()) {
-                std::cerr << "[tow2-mpeg] regist mpeg=" << psprecomp::hex32(ctx.gpr[4])
-                          << " type=" << ctx.gpr[5] << " num=" << ctx.gpr[6] << "\n";
-            }
-            ctx.set_gpr(2, next_stream++);
-        });
-    runtime.register_hle("sceMpeg", 0x591A4AA2u, // sceMpegUnRegistStream
-        [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
-            ctx.set_gpr(2, 0u);
-        });
-    runtime.register_hle("sceMpeg", 0xA780CF7Eu, // sceMpegMallocAvcEsBuf
-        [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
-            ctx.set_gpr(2, 1u);
-        });
-    runtime.register_hle("sceMpeg", 0xCEB870B1u, // sceMpegFreeAvcEsBuf
-        [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
-            ctx.set_gpr(2, 0u);
-        });
-    runtime.register_hle("sceMpeg", 0x167AFD9Eu, // sceMpegInitAu
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
-            const std::uint32_t buffer = ctx.gpr[5];
-            const std::uint32_t au = ctx.gpr[6];
-            if (au == 0u || !rt.memory().contains(au, 0x18u)) {
-                ctx.set_gpr(2, 0x80628002u);
-                return;
-            }
-            const bool avc = buffer == 1u || buffer == 2u;
-            rt.memory().store32(au + 0x00u, 0u); // pts low
-            rt.memory().store32(au + 0x04u, 0u); // pts high
-            rt.memory().store32(au + 0x08u, avc ? 0u : 0xFFFFFFFFu); // dts low
-            rt.memory().store32(au + 0x0Cu, avc ? 0u : 0xFFFFFFFFu); // dts high
-            rt.memory().store32(au + 0x10u, 0u); // esBuffer
-            rt.memory().store32(au + 0x14u, avc ? 2048u : 2112u); // esSize
-            ctx.set_gpr(2, 0u);
-        });
-    runtime.register_hle("sceMpeg", 0xB240A59Eu, // sceMpegRingbufferPut
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
-            const std::uint32_t ringbuffer = ctx.gpr[4];
-            if (ringbuffer == 0u || !rt.memory().contains(ringbuffer, 48u)) {
-                ctx.set_gpr(2, 0x80020005u);
-                return;
-            }
-            // Decoding is driven directly from the host stream; the guest
-            // ringbuffer still needs plausible packet counts for its loop.
-            if (mpeg_diag()) {
-                std::cerr << "[tow2-mpeg] ringbuffer-put ring=" << psprecomp::hex32(ringbuffer)
-                          << " num=" << ctx.gpr[5] << " avail=" << ctx.gpr[6] << "\n";
-            }
-            const std::uint32_t packets = rt.memory().load32(ringbuffer + 0u);
-            const std::uint32_t written = rt.memory().load32(ringbuffer + 8u);
-            const std::uint32_t used = rt.memory().load32(ringbuffer + 12u);
-            const std::uint32_t requested = ctx.gpr[5];
-            std::uint32_t num = requested;
-            // The PMF's first 2048-byte packet is the PSMF header; the movie
-            // worker's ring-buffer accounting must stop at the remaining data
-            // packets or its byte counter overshoots the stream target and the
-            // movie-player state machine never reaches its exit state.
-            if (g_pmf_packet_count > 1u) {
-                const std::uint32_t cap = g_pmf_packet_count - 1u;
-                const std::uint32_t remaining = written < cap ? cap - written : 0u;
-                num = std::min(num, remaining);
-            }
-            rt.memory().store32(ringbuffer + 8u, written + num);
-            rt.memory().store32(ringbuffer + 12u, std::min(packets, used + num));
-            ctx.set_gpr(2, num);
-        });
-    runtime.register_hle("sceMpeg", 0x800C44DFu, // sceMpegAtracDecode
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
-            const std::uint32_t init = ctx.gpr[7];
-            if (mpeg_diag()) {
-                std::cerr << "[tow2-mpeg] atrac-decode mpeg=" << psprecomp::hex32(ctx.gpr[4])
-                          << " au=" << psprecomp::hex32(ctx.gpr[5])
-                          << " buffer=" << psprecomp::hex32(ctx.gpr[6])
-                          << " init=" << psprecomp::hex32(init) << "\n";
-            }
-            const std::uint32_t audio_buffer = ctx.gpr[6];
-            std::size_t decoded_bytes = 0u;
-            if (audio_buffer != 0u && rt.memory().contains(audio_buffer, 8192u)) {
-                std::string error;
-                if (ensure_atrac_player(rt, error)) {
-                    std::vector<std::uint8_t> pcm(8192u);
-                    decoded_bytes = g_atrac_player->read_pcm(pcm.data(), pcm.size());
-                    if (mpeg_diag()) {
-                        static std::uint32_t reads = 0u;
-                        if (reads < 8u) {
-                            ++reads;
-                            std::cerr << "[tow2-mpeg] atrac-pcm bytes="
-                                      << decoded_bytes << " frames="
-                                      << g_atrac_player->decoded_frames() << "\n";
-                        }
-                    }
-                    rt.memory().copy_in(audio_buffer,
-                        std::span<const std::uint8_t>(pcm.data(), pcm.size()));
-                } else {
-                    if (mpeg_diag()) std::cerr << "[tow2-mpeg] " << error << "\n";
-                    rt.memory().zero(audio_buffer, 8192u);
-                }
-            }
-            if (init != 0u && rt.memory().contains(init, 4u))
-                rt.memory().store32(init, decoded_bytes != 0u ? 1u : 0u);
-            ctx.set_gpr(2, 0u);
-        });
-    runtime.register_hle("sceMpeg", 0xFE246728u, // sceMpegGetAvcAu
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
-            const std::uint32_t au = ctx.gpr[6];
-            const std::uint32_t attr = ctx.gpr[7];
-            if (mpeg_diag()) {
-                std::cerr << "[tow2-mpeg] get-avc mpeg=" << psprecomp::hex32(ctx.gpr[4])
-                          << " stream=" << psprecomp::hex32(ctx.gpr[5])
-                          << " au=" << psprecomp::hex32(au) << " attr=" << psprecomp::hex32(attr) << "\n";
-            }
-            if (au != 0u && rt.memory().contains(au, 0x18u)) {
-                rt.memory().zero(au, 0x18u);
-                rt.memory().store32(au + 0x14u, 2048u);
-            }
-            if (attr != 0u && rt.memory().contains(attr, 4u))
-                rt.memory().store32(attr, 0u);
-            if (g_mpeg_video_eof) {
-                ctx.set_gpr(2, 0x80618001u); // SCE_MPEG_ERROR_NO_DATA
-                return;
-            }
-            consume_mpeg_packet(rt, ctx.gpr[4]);
-            ctx.set_gpr(2, 0u);
-        });
-    runtime.register_hle("sceMpeg", 0xE1CE83A7u, // sceMpegGetAtracAu
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
-            const std::uint32_t au = ctx.gpr[6];
-            const std::uint32_t attr = ctx.gpr[7];
-            if (mpeg_diag()) {
-                std::cerr << "[tow2-mpeg] get-atrac mpeg=" << psprecomp::hex32(ctx.gpr[4])
-                          << " stream=" << psprecomp::hex32(ctx.gpr[5])
-                          << " au=" << psprecomp::hex32(au) << "\n";
-            }
-            if (au != 0u && rt.memory().contains(au, 0x18u)) {
-                rt.memory().zero(au, 0x18u);
-                rt.memory().store32(au + 0x14u, 0u);
-            }
-            if (attr != 0u && rt.memory().contains(attr, 4u))
-                rt.memory().store32(attr, 0u);
-            if (g_mpeg_video_eof) {
-                ctx.set_gpr(2, 0x80618001u); // SCE_MPEG_ERROR_NO_DATA
-                return;
-            }
-            consume_mpeg_packet(rt, ctx.gpr[4]);
-            ctx.set_gpr(2, 0u);
-        });
-    runtime.register_hle("sceMpeg", 0x0E3C2E9Du, // sceMpegAvcDecode
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
-            const std::uint32_t init = ctx.gpr[8];
-            const std::uint32_t buffer_ptr = ctx.gpr[7];
-            if (mpeg_diag()) {
-                std::cerr << "[tow2-mpeg] avc-decode mpeg=" << psprecomp::hex32(ctx.gpr[4])
-                          << " au=" << psprecomp::hex32(ctx.gpr[5])
-                          << " width=" << ctx.gpr[6]
-                          << " buffer_ptr=" << psprecomp::hex32(buffer_ptr)
-                          << " init=" << psprecomp::hex32(init)
-                          << " frame=" << g_present_count
-                          << " dest=" << (buffer_ptr != 0u && rt.memory().contains(buffer_ptr, 4u)
-                                               ? psprecomp::hex32(rt.memory().load32(buffer_ptr)) : "?")
-                          << "\n";
-            }
-            std::string error;
-            if (!ensure_mpeg_player(rt, error)) {
-                if (mpeg_diag()) std::cerr << "[tow2-mpeg] " << error << "\n";
-                if (init != 0u && rt.memory().contains(init, 4u))
-                    rt.memory().store32(init, 0u);
-                ctx.set_gpr(2, 1u);
-                return;
-            }
-            int decoded_width = 0;
-            int decoded_height = 0;
-            const bool decoded = g_mpeg_player->decode_next(
-                g_mpeg_frame, decoded_width, decoded_height);
-            if (!decoded) {
-                g_mpeg_video_eof = true;
-                if (mpeg_diag()) {
-                    std::cerr << "[tow2-mpeg] end of video stream\n";
-                    if (MpegState *eof_state = mpeg_state_for(rt, ctx.gpr[4]);
-                        eof_state != nullptr && eof_state->ringbuffer != 0u &&
-                        rt.memory().contains(eof_state->ringbuffer, 48u)) {
-                        std::cerr << "[tow2-mpeg] eof ring packets="
-                                  << rt.memory().load32(eof_state->ringbuffer + 0u)
-                                  << " read=" << rt.memory().load32(eof_state->ringbuffer + 4u)
-                                  << " written=" << rt.memory().load32(eof_state->ringbuffer + 8u)
-                                  << " used=" << rt.memory().load32(eof_state->ringbuffer + 12u)
-                                  << "\n";
-                    }
-                }
-                if (init != 0u && rt.memory().contains(init, 4u))
-                    rt.memory().store32(init, 0u);
-                // Clear the stale "stream active" bit and publish the
-                // completion event once so the file reader can drain.
-                reset_named_event_flag(rt, "cOnMediaStream", 0x0Fu);
-                // PPSSPP A/B: the real movie task ends with [fp+0x2C] == 0.
-                // Treat end-of-stream as a successful no-frame decode.
-                ctx.set_gpr(2, 0u);
-                return;
-            }
-            const std::uint32_t destination =
-                buffer_ptr != 0u && rt.memory().contains(buffer_ptr, 4u)
-                    ? rt.memory().load32(buffer_ptr) : 0u;
-            MpegState *state = mpeg_state_for(rt, ctx.gpr[4]);
-            const std::uint32_t width = ctx.gpr[6] != 0u ? ctx.gpr[6]
-                : (state != nullptr && state->frame_width != 0u ? state->frame_width : 480u);
-            const std::uint32_t pixel_mode = state != nullptr ? state->pixel_mode : 3u;
-            const bool wrote = write_mpeg_frame(
-                rt, destination, width, pixel_mode, g_mpeg_frame,
-                decoded_width, decoded_height);
-            if (!wrote) {
-                if (mpeg_diag()) {
-                    std::cerr << "[tow2-mpeg] write failed dest="
-                              << psprecomp::hex32(destination) << " width=" << width
-                              << " pixel=" << pixel_mode << "\n";
-                }
-                if (init != 0u && rt.memory().contains(init, 4u))
-                    rt.memory().store32(init, 0u);
-                ctx.set_gpr(2, 1u);
-                return;
-            }
-            if (state != nullptr) ++state->video_frames;
-            if (init != 0u && rt.memory().contains(init, 4u))
-                rt.memory().store32(init, 1u);
-            ctx.set_gpr(2, 0u);
-        });
-    runtime.register_hle("sceMpeg", 0x0F6C18D7u, // sceMpegAvcDecodeDetail
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
-            const std::uint32_t detail = ctx.gpr[5];
-            if (detail != 0u && rt.memory().contains(detail, 36u)) {
-                rt.memory().zero(detail, 36u);
-                MpegState *state = mpeg_state_for(rt, ctx.gpr[4]);
-                rt.memory().store32(detail + 0u, g_mpeg_video_eof ? 0u : 1u);
-                rt.memory().store32(detail + 4u, state != nullptr ? state->video_frames : 0u);
-                rt.memory().store32(detail + 8u, 480u);
-                rt.memory().store32(detail + 12u, 272u);
-                rt.memory().store32(detail + 32u, g_mpeg_video_eof ? 0u : 1u);
-            }
-            ctx.set_gpr(2, 0u);
-        });
-    runtime.register_hle("sceMpeg", 0x740FCCD1u, // sceMpegAvcDecodeStop
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
-            const std::uint32_t status = ctx.gpr[7];
-            if (status != 0u && rt.memory().contains(status, 4u))
-                rt.memory().store32(status, 0u);
-            ctx.set_gpr(2, 0u);
-        });
-    runtime.register_hle("sceMpeg", 0xBE45C5A6u, // sceMpegAvcDecodeMode
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
-            if (mpeg_diag() && ctx.gpr[5] != 0u && rt.memory().contains(ctx.gpr[5], 8u)) {
-                std::cerr << "[tow2-mpeg] decode-mode mpeg=" << psprecomp::hex32(ctx.gpr[4])
-                          << " mode=" << rt.memory().load32(ctx.gpr[5])
-                          << " pixel=" << rt.memory().load32(ctx.gpr[5] + 4u) << "\n";
-            }
-            if (MpegState *state = mpeg_state_for(rt, ctx.gpr[4]); state != nullptr &&
-                ctx.gpr[5] != 0u && rt.memory().contains(ctx.gpr[5], 8u)) {
-                state->pixel_mode = rt.memory().load32(ctx.gpr[5] + 4u);
-            }
-            ctx.set_gpr(2, 0u);
-        });
-    runtime.register_hle("sceMpeg", 0x4571CC64u, // sceMpegAvcDecodeFlush
-        [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
-            ctx.set_gpr(2, 0u);
-        });
-    runtime.register_hle("sceMpeg", 0xF8DCB679u, // sceMpegQueryAtracEsSize
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
-            const std::uint32_t size_out = ctx.gpr[5];
-            const std::uint32_t output_out = ctx.gpr[6];
-            if (size_out != 0u && rt.memory().contains(size_out, 4u))
-                rt.memory().store32(size_out, 2112u);
-            if (output_out != 0u && rt.memory().contains(output_out, 4u))
-                rt.memory().store32(output_out, 8192u);
             ctx.set_gpr(2, 0u);
         });
     // ---------------------------------------------------------------------
@@ -6894,7 +5702,7 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
             // movie, so a silent port must retire the task. Only the exact
             // running->idle pair is cleared; PSPRECOMP_TOW2_SOUND_WAIT=1 keeps
             // the true wait for audio bring-up.
-            if (std::getenv("PSPRECOMP_TOW2_SOUND_WAIT") == nullptr) {
+            if (!tow2::env_present("PSPRECOMP_TOW2_SOUND_WAIT")) {
                 auto &memory = rt.memory();
                 if (memory.contains(0x08D14F10u, 4u)) {
                     const std::uint32_t manager = memory.load32(0x08D14F10u);
@@ -6922,7 +5730,7 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
             // -1. Once the object latches an advance request (+0x12D) and the
             // text is revealed, retire the text so the controller can run the
             // next command. PSPRECOMP_TOW2_SKIT_WAIT=1 keeps the true wait.
-            if (std::getenv("PSPRECOMP_TOW2_SKIT_WAIT") == nullptr) {
+            if (!tow2::env_present("PSPRECOMP_TOW2_SKIT_WAIT")) {
                 auto &memory = rt.memory();
                 constexpr std::uint32_t kSkitController = 0x08DA0340u;
                 if (memory.contains(kSkitController + 8u, 4u)) {
@@ -6967,7 +5775,7 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
             // tick, so print the controller/line state periodically to see
             // which wait the dialogue is parked on.
             //   PSPRECOMP_TOW2_SKIT_DIAG=1
-            if (std::getenv("PSPRECOMP_TOW2_SKIT_DIAG") != nullptr &&
+            if (tow2::env_present("PSPRECOMP_TOW2_SKIT_DIAG") &&
                 g_present_count % 30u == 0u) {
                 auto &memory = rt.memory();
                 constexpr std::uint32_t kSkitController = 0x08DA0340u;
@@ -7007,7 +5815,7 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
             // (leader+0x1151 bit 0 stays set, leader+0x1174 is null). Reattach
             // the first field entity and leave event/camera mode so the field
             // accepts movement. PSPRECOMP_TOW2_FIELD_CONTROL=1 enables it.
-            if (std::getenv("PSPRECOMP_TOW2_FIELD_CONTROL") != nullptr) {
+            if (tow2::env_present("PSPRECOMP_TOW2_FIELD_CONTROL")) {
                 auto &memory = rt.memory();
                 constexpr std::uint32_t kLeader = 0x09FA1100u;
                 constexpr std::uint32_t kField = 0x09FA02F0u;
@@ -7092,14 +5900,14 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
             }
             // Restore the field-scene request the charmake return path never
             // issues, then let the game's own queue processor spawn actors.
-            if (std::getenv("PSPRECOMP_TOW2_SCENE_RESTORE") != nullptr) {
+            if (tow2::env_present("PSPRECOMP_TOW2_SCENE_RESTORE")) {
                 field_scenario_model(rt, ctx);
             }
             // Model the field's own actor-list producer with one extra slot.
-            if (std::getenv("PSPRECOMP_TOW2_ACTOR_APPEND") != nullptr) {
+            if (tow2::env_present("PSPRECOMP_TOW2_ACTOR_APPEND")) {
                 field_actor_append_model(rt, ctx);
             }
-            if (std::getenv("PSPRECOMP_TOW2_PRESENT_DIAG") != nullptr &&
+            if (tow2::env_present("PSPRECOMP_TOW2_PRESENT_DIAG") &&
                 (presents <= 3u || presents % 240u == 0u)) {
                 auto &memory = rt.memory();
                 static std::uint32_t container = 0u;
@@ -7201,44 +6009,7 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
         [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
             const std::uint32_t vcount =
                 static_cast<std::uint32_t>(g_scheduler.now_us / 16683u);
-            if ((std::getenv("PSPRECOMP_TOW2_MOVIE_STOP") != nullptr ||
-                 std::getenv("PSPRECOMP_TOW2_MOVIE_COUNTERS") != nullptr) &&
-                ctx.gpr[31] >= 0x08A63C00u && ctx.gpr[31] < 0x08A63D00u) {
-                g_movie_vcount = vcount;
-                g_movie_fp = ctx.gpr[30];
-                if (g_movie_fp != 0u && rt.memory().contains(g_movie_fp, 0x38u)) {
-                    g_movie_counter_18 =
-                        rt.memory().load32(g_movie_fp + 0x18u);
-                    g_movie_counter_1c =
-                        rt.memory().load32(g_movie_fp + 0x1Cu);
-                    g_movie_counter_30 =
-                        rt.memory().load32(g_movie_fp + 0x30u);
-                    g_movie_counter_34 =
-                        rt.memory().load32(g_movie_fp + 0x34u);
-                }
-            }
-            if (std::getenv("PSPRECOMP_TOW2_MOVIE_COUNTERS") != nullptr &&
-                ctx.gpr[31] >= 0x08A63C00u && ctx.gpr[31] < 0x08A63D00u) {
-                static std::uint32_t last_vcount = 0xFFFFFFFFu;
-                static std::uint32_t logs = 0u;
-                if (vcount != last_vcount && logs < 240u) {
-                    const std::uint32_t fp = ctx.gpr[30];
-                    if (fp != 0u && rt.memory().contains(fp, 0x34u)) {
-                        std::cerr << "[movie-counters] ra="
-                                  << psprecomp::hex32(ctx.gpr[31])
-                                  << " fp=" << psprecomp::hex32(fp)
-                                  << " +18=" << psprecomp::hex32(
-                                         rt.memory().load32(fp + 0x18u))
-                                  << " +1C=" << psprecomp::hex32(
-                                         rt.memory().load32(fp + 0x1Cu))
-                                  << " +30=" << psprecomp::hex32(
-                                         rt.memory().load32(fp + 0x30u))
-                                  << " vcount=" << vcount << "\n";
-                        last_vcount = vcount;
-                        ++logs;
-                    }
-                }
-            }
+            features::intro_movie::observe_vcount(rt, ctx, vcount);
             ctx.set_gpr(2, vcount);
         });
     runtime.register_hle("sceDisplay", 0xDBA6C4C4u, // sceDisplayGetFramePerSec
@@ -7268,8 +6039,8 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
                 ctx.set_gpr(2, 0u);
                 return;
             }
-            std::uint32_t buttons = injected_pad_mask();
-            if (std::getenv("PSPRECOMP_TOW2_CTRL_DIAG") != nullptr) {
+            std::uint32_t buttons = features::pad_input::injected_pad_mask(g_scheduler.now_us);
+            if (tow2::env_present("PSPRECOMP_TOW2_CTRL_DIAG")) {
                 static std::uint64_t reads = 0u;
                 ++reads;
                 if (reads <= 16u || reads % 600u == 0u || buttons != 0u) {
@@ -7289,7 +6060,7 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
                 rt.memory().zero(at, 16u);
                 rt.memory().store32(at, static_cast<std::uint32_t>(g_scheduler.now_us));
                 rt.memory().store32(at + 4u, buttons);
-                rt.memory().store32(at + 8u, injected_analog());
+                rt.memory().store32(at + 8u, features::pad_input::injected_analog(g_scheduler.now_us));
                 rt.memory().store32(at + 12u, 0u);
             }
             ctx.set_gpr(2, count);
@@ -7392,7 +6163,7 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
     // AVIOContext over a host copy of the bytes.
     auto atrac_diag = []() {
         static const bool enabled =
-            std::getenv("PSPRECOMP_TOW2_ATRAC_DIAG") != nullptr;
+            tow2::env_present("PSPRECOMP_TOW2_ATRAC_DIAG");
         return enabled;
     };
     auto find_atrac = [](std::uint32_t id) -> tow2::Atrac3Stream * {
@@ -7780,7 +6551,7 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
                     rt.memory().store32(data + 44u, 2u); // OSK_RESULT_CHANGED
                 }
             }
-            if (std::getenv("PSPRECOMP_TOW2_OSK_DIAG") != nullptr)
+            if (tow2::env_present("PSPRECOMP_TOW2_OSK_DIAG"))
                 std::cerr << "[tow2-osk] init params="
                           << psprecomp::hex32(g_osk_params)
                           << " -> visible\n";
@@ -7794,13 +6565,13 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
             if (g_osk_params != 0u &&
                 rt.memory().contains(g_osk_params, 0x40u))
                 rt.memory().store32(g_osk_params + 0x38u, 4u); // quit
-            if (std::getenv("PSPRECOMP_TOW2_OSK_DIAG") != nullptr)
+            if (tow2::env_present("PSPRECOMP_TOW2_OSK_DIAG"))
                 std::cerr << "[tow2-osk] update -> quit\n";
             ctx.set_gpr(2, 0u);
         });
     runtime.register_hle("sceUtility", 0xF3F76017u, // sceUtilityOskGetStatus
         [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
-            if (std::getenv("PSPRECOMP_TOW2_OSK_DIAG") != nullptr) {
+            if (tow2::env_present("PSPRECOMP_TOW2_OSK_DIAG")) {
                 static std::uint32_t gets = 0u;
                 if (gets++ < 32u)
                     std::cerr << "[tow2-osk] status -> " << g_osk_status
@@ -7814,7 +6585,7 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
                 rt.memory().contains(g_osk_params, 0x40u))
                 rt.memory().store32(g_osk_params + 0x38u, 5u); // finished
             g_osk_status = 0;
-            if (std::getenv("PSPRECOMP_TOW2_OSK_DIAG") != nullptr)
+            if (tow2::env_present("PSPRECOMP_TOW2_OSK_DIAG"))
                 std::cerr << "[tow2-osk] shutdown\n";
             ctx.set_gpr(2, 0u);
         });
@@ -7857,7 +6628,7 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
         const float channel_r =
             static_cast<float>(g_audio_channel_volume_r[channel]) / 32768.0f;
         static const bool audio_diag =
-            std::getenv("PSPRECOMP_TOW2_AUDIO_DIAG") != nullptr;
+            tow2::env_present("PSPRECOMP_TOW2_AUDIO_DIAG");
         if (audio_diag) {
             static std::uint64_t probe = 0;
             if (probe++ < 24u) {
@@ -8005,7 +6776,7 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
             g_sas.max_voices = static_cast<std::int32_t>(ctx.gpr[6]);
             g_sas.output_mode = static_cast<std::int32_t>(ctx.gpr[7]);
             g_sas.sample_rate = static_cast<std::int32_t>(ctx.gpr[8]);
-            if (std::getenv("PSPRECOMP_TOW2_SAS_DIAG") != nullptr) {
+            if (tow2::env_present("PSPRECOMP_TOW2_SAS_DIAG")) {
                 std::cerr << "[tow2-sas] init grain=" << g_sas.grain
                           << " max_voices=" << g_sas.max_voices
                           << " mode=" << g_sas.output_mode
@@ -8029,7 +6800,7 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
         const std::size_t frames = static_cast<std::size_t>(grain);
         const bool stereo_output = g_sas.output_mode == 0;
         static const bool sas_diag =
-            std::getenv("PSPRECOMP_TOW2_SAS_DIAG") != nullptr;
+            tow2::env_present("PSPRECOMP_TOW2_SAS_DIAG");
         if (sas_diag && g_sas.voice_mask != 0u) {
             static std::uint64_t render_log = 0;
             if (render_log++ < 12u) {
@@ -8241,7 +7012,7 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
         });
     runtime.register_hle("sceSasCore", 0x76F01ACAu, // __sceSasSetKeyOn
         [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
-            if (std::getenv("PSPRECOMP_TOW2_SAS_DIAG") != nullptr) {
+            if (tow2::env_present("PSPRECOMP_TOW2_SAS_DIAG")) {
                 static std::uint64_t log = 0;
                 if (log++ < 64u)
                     std::cerr << "[tow2-sas] key-on voice=" << (ctx.gpr[5] & 31u)
@@ -8252,7 +7023,7 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
         });
     runtime.register_hle("sceSasCore", 0xA0CF2FA4u, // __sceSasSetKeyOff
         [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
-            if (std::getenv("PSPRECOMP_TOW2_SAS_DIAG") != nullptr) {
+            if (tow2::env_present("PSPRECOMP_TOW2_SAS_DIAG")) {
                 static std::uint64_t log = 0;
                 if (log++ < 64u)
                     std::cerr << "[tow2-sas] key-off voice=" << (ctx.gpr[5] & 31u)
@@ -8272,7 +7043,7 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
             voice.loop = ctx.gpr[8] != 0u;
             const bool ok = decode_vag_sample(rt.memory(), address, size, voice);
             static std::uint64_t voice_log = 0;
-            if (std::getenv("PSPRECOMP_TOW2_SAS_DIAG") != nullptr &&
+            if (tow2::env_present("PSPRECOMP_TOW2_SAS_DIAG") &&
                 voice_log++ < 64u) {
                 std::cerr << "[tow2-sas] set-voice index=" << voice_index
                           << " addr=0x" << std::hex << address << std::dec
@@ -8288,7 +7059,7 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
             const std::uint32_t voice = ctx.gpr[5] & 31u;
             const int pitch = static_cast<int>(ctx.gpr[6]);
             g_sas.voices[voice].pitch = std::clamp(pitch, 1, 0x4000);
-            if (std::getenv("PSPRECOMP_TOW2_SAS_DIAG") != nullptr) {
+            if (tow2::env_present("PSPRECOMP_TOW2_SAS_DIAG")) {
                 static std::uint64_t log = 0;
                 if (log++ < 64u)
                     std::cerr << "[tow2-sas] pitch voice=" << voice
@@ -8304,7 +7075,7 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
                 std::min<std::uint32_t>(ctx.gpr[6], kSasVolumeMax));
             g_sas.voices[voice].volume_r = static_cast<int>(
                 std::min<std::uint32_t>(ctx.gpr[7], kSasVolumeMax));
-            if (std::getenv("PSPRECOMP_TOW2_SAS_DIAG") != nullptr) {
+            if (tow2::env_present("PSPRECOMP_TOW2_SAS_DIAG")) {
                 static std::uint64_t log = 0;
                 if (log++ < 64u)
                     std::cerr << "[tow2-sas] volume voice=" << voice
@@ -8339,7 +7110,7 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
             if ((mask & 0x08u) != 0u)
                 target.release_rate = ctx.gpr[10] & 0x7FFFFFFFu;
             target.configured = true;
-            if (std::getenv("PSPRECOMP_TOW2_SAS_DIAG") != nullptr) {
+            if (tow2::env_present("PSPRECOMP_TOW2_SAS_DIAG")) {
                 static std::uint64_t log = 0;
                 if (log++ < 40u)
                     std::cerr << "[tow2-sas] adsr voice=" << voice
@@ -8370,7 +7141,7 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
             target.sustain_level = std::min<std::uint32_t>(
                 ((envelope1 & 0x0Fu) + 1u) << 26u, kSasEnvelopeMax);
             target.configured = true;
-            if (std::getenv("PSPRECOMP_TOW2_SAS_DIAG") != nullptr) {
+            if (tow2::env_present("PSPRECOMP_TOW2_SAS_DIAG")) {
                 static std::uint64_t log = 0;
                 if (log++ < 40u)
                     std::cerr << "[tow2-sas] simple-adsr voice=" << voice
