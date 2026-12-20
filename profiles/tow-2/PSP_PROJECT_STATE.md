@@ -135,6 +135,26 @@ Last verified result:
 - Verified: `Tow2Native` builds and the 300k-dispatch smoke run still stops at
   the dispatch limit with the expected moved diagnostics.
 
+## Field/scene models and tracing hooks extracted (2026-12-20)
+
+- Added `host/features/tow2_field.{hpp,cpp}` with `FieldFeature` owning:
+  - `field_scenario_model` (scene restore, qdata probe, field-setup probe),
+  - `field_actor_append_model` (actor table append model),
+  - `apply_field_control` / `on_frame` (field control model, including the
+    captured character object from `CharacterCreationFeature`),
+  - scene tracing hooks (`scene_caller_hook`, `scene_watch_hook`,
+    `chained_call_pre_hook`, `chained_call_return_hook`) and their
+    container-drive/container-state diagnostics,
+  - hook registration via `register_hooks()`.
+- `tow2_hle.cpp` now owns `g_field` and delegates the display-frame field
+  model to `g_field.on_frame()`, title mount arming to
+  `g_field.on_title_mount_started()`, hook installation to
+  `g_field.register_hooks()`, and report_threads owner diagnostics to
+  `g_field.asset_owner()`.
+- Removed the field/scene globals and free functions from `tow2_hle.cpp`.
+- Verified: `Tow2Native` builds; 300k-dispatch smoke run with
+  `PSPRECOMP_TOW2_FIELD_CONTROL=1` reaches the expected dispatch-limit stop.
+
 ## AOT coverage audit — nothing left to recompile (2026-12-13)
 
 Checked whether any guest function is still missing from the corpus before
