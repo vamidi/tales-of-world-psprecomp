@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <string>
+#include <vector>
 
 // Field/scene models and tracing hooks for Tales of the World: Radiant
 // Mythology 2.
@@ -58,10 +59,12 @@
 //   PSPRECOMP_TOW2_SCENE_TRACE=1        log scene/movie/quest entry points
 //   PSPRECOMP_TOW2_SCENE_WATCH=1        watch the active scene pointer/id
 //   PSPRECOMP_TOW2_TRACE_PCS=...        trace sorted dispatch PCs (pre hook)
+//   PSPRECOMP_TOW2_TRACE_PCS_FROM_US=   only log after this scheduler time
 //   PSPRECOMP_TOW2_TRACE_RA=...         trace return addresses
 //   PSPRECOMP_TOW2_TRACE_A0=...         trace callers with object in a0
 //   PSPRECOMP_TOW2_TRACE_UID=...        trace one thread uid (optional range)
 //   PSPRECOMP_TOW2_TRACE_RET=...        trace v0 return values (post hook)
+//   PSPRECOMP_TOW2_TRACE_RET_FROM_US=   only log returns after this time
 //   PSPRECOMP_TOW2_TRACE_CHAIN_FROM=... trace chained calls from an address
 //   PSPRECOMP_TOW2_DRIVE_CONTAINER=1    arm the container-drive diagnostic
 //   PSPRECOMP_TOW2_STATE_WATCH=1        watch container state at +1228
@@ -137,11 +140,170 @@ private:
                                   std::uint32_t target_pc,
                                   std::uint32_t native_depth);
 
+    // Environment configuration parsed once in register_hooks().
+    void load_trace_config();
+    void load_trace_uid_config();
+    void load_chain_from_config();
+
+    // Pre-dispatch (scene_caller_hook) diagnostics; each handles one filter.
+    void trace_filtered_pcs(psprecomp::Runtime &runtime,
+                            const psprecomp::AllegrexContext &ctx,
+                            std::uint32_t dispatch_pc,
+                            std::int32_t thread_uid);
+    void trace_return_addresses(const psprecomp::AllegrexContext &ctx,
+                                std::uint32_t dispatch_pc,
+                                std::int32_t thread_uid);
+    void trace_object_callers(const psprecomp::AllegrexContext &ctx,
+                              std::uint32_t dispatch_pc,
+                              std::int32_t thread_uid);
+    void trace_thread_uid(psprecomp::Runtime &runtime,
+                          const psprecomp::AllegrexContext &ctx,
+                          std::uint32_t dispatch_pc,
+                          std::int32_t thread_uid);
+    void trace_scene_events(psprecomp::Runtime &runtime,
+                            const psprecomp::AllegrexContext &ctx,
+                            std::uint32_t dispatch_pc,
+                            std::int32_t thread_uid);
+    void trace_title_caller(const psprecomp::AllegrexContext &ctx,
+                            std::uint32_t dispatch_pc,
+                            std::int32_t thread_uid);
+    void trace_scene_callers(const psprecomp::AllegrexContext &ctx,
+                             std::uint32_t dispatch_pc,
+                             std::int32_t thread_uid);
+    void note_asset_owner(const psprecomp::AllegrexContext &ctx,
+                          std::int32_t thread_uid);
+    void trace_archive_open(psprecomp::Runtime &runtime,
+                            const psprecomp::AllegrexContext &ctx,
+                            std::int32_t thread_uid);
+    void dump_title_mount_list(psprecomp::Runtime &runtime,
+                               std::uint32_t manager);
+    void dump_title_arc_list(psprecomp::Runtime &runtime,
+                             std::uint32_t manager);
+    void inspect_open_archive(psprecomp::Runtime &runtime,
+                              const std::string &path);
+    void trace_scene_caller_pcs(const psprecomp::AllegrexContext &ctx,
+                                std::uint32_t dispatch_pc,
+                                std::int32_t thread_uid);
+    void run_container_diagnostics(psprecomp::Runtime &runtime,
+                                   const psprecomp::AllegrexContext &ctx);
+    void run_resolver_probe(psprecomp::Runtime &runtime,
+                            const psprecomp::AllegrexContext &ctx,
+                            const char *query);
+    void write_resolver_query(psprecomp::Runtime &runtime, const char *query);
+    void dump_resolver_manager(psprecomp::Runtime &runtime,
+                               std::uint32_t manager);
+    struct VfsProbeResult {
+        bool manager_ok = false;
+        bool find_ok = false;
+        std::uint32_t manager = 0u;
+        std::uint32_t find = 0u;
+    };
+    VfsProbeResult probe_vfs_entry(psprecomp::Runtime &runtime,
+                                   const psprecomp::AllegrexContext &ctx);
+    void run_vfs_check(psprecomp::Runtime &runtime,
+                       const psprecomp::AllegrexContext &ctx);
+    void dump_vfs_list(psprecomp::Runtime &runtime, std::uint32_t manager);
+    void dump_vfs_node(psprecomp::Runtime &runtime, std::uint32_t node);
+    void dump_container_sprites(psprecomp::Runtime &runtime);
+    void dump_mount_child_objects(psprecomp::Runtime &runtime,
+                                  std::uint32_t node);
+    void watch_container_state(psprecomp::Runtime &runtime,
+                               std::int32_t thread_uid);
+
+    // Post-dispatch (scene_watch_hook) and chained-call diagnostics.
+    void trace_return_value(const psprecomp::AllegrexContext &ctx,
+                            std::uint32_t dispatch_pc,
+                            std::int32_t thread_uid);
+    void watch_scene_pointer(psprecomp::Runtime &runtime,
+                             std::uint32_t dispatch_pc,
+                             std::int32_t thread_uid);
+    void trace_chain_from(const psprecomp::AllegrexContext &ctx,
+                          std::uint32_t target_pc);
+    void trace_chained_pcs(const psprecomp::AllegrexContext &ctx,
+                           std::uint32_t target_pc,
+                           std::uint32_t native_depth);
+    void write_a0_summary() const;
+
+    // Field control model helpers.
+    void retire_opening_trigger(psprecomp::GuestMemory &memory,
+                                std::uint32_t leader,
+                                std::uint32_t trigger);
+    void attach_field_actor(psprecomp::GuestMemory &memory,
+                            std::uint32_t field,
+                            std::uint32_t entities,
+                            std::uint32_t player);
+    void restore_skit_camera_target(psprecomp::GuestMemory &memory,
+                                    std::uint32_t leader);
+
+    // Scene restore / qdata probe helpers.
+    struct SceneQueueResult {
+        bool queue_ok = false;
+        bool process_ok = false;
+        std::uint32_t queue = 0u;
+        std::uint32_t process_ret = 0u;
+    };
+
+    std::uint32_t configured_scene_id() const;
+    void probe_qdata_load(psprecomp::Runtime &runtime,
+                          psprecomp::AllegrexContext &ctx,
+                          std::uint32_t manager,
+                          std::uint32_t scene_block);
+    SceneQueueResult run_scene_queue(psprecomp::Runtime &runtime,
+                                     psprecomp::AllegrexContext &ctx);
+    void probe_field_setup(psprecomp::Runtime &runtime,
+                           psprecomp::AllegrexContext &ctx,
+                           std::uint32_t field,
+                           std::uint32_t scene_block,
+                           std::uint32_t manager);
+
+    // Actor append model helpers.
+    std::uint32_t actor_definition_table(psprecomp::Runtime &runtime,
+                                         psprecomp::AllegrexContext &ctx,
+                                         std::uint32_t definitions);
+
     void field_scenario_model(psprecomp::Runtime &runtime,
                               psprecomp::AllegrexContext &ctx);
     void field_actor_append_model(psprecomp::Runtime &runtime,
                                   psprecomp::AllegrexContext &ctx);
     void apply_field_control(psprecomp::Runtime &runtime);
+
+    // Trace filters parsed in register_hooks(). Keeping them in the feature
+    // avoids repeated environment parsing and hidden function-local statics.
+    std::vector<std::uint32_t> trace_pcs_;
+    std::uint64_t trace_pcs_from_us_ = 0u;
+    std::vector<std::uint32_t> trace_ras_;
+    std::vector<std::uint32_t> trace_a0s_;
+    int trace_uid_ = -1;
+    std::uint64_t trace_uid_from_us_ = 0u;
+    std::uint64_t trace_uid_count_ = 0u;
+    bool scene_trace_ = false;
+    std::vector<std::uint32_t> trace_ret_;
+    std::uint64_t trace_ret_from_us_ = 0u;
+    std::uint32_t chain_from_start_ = 0u;
+    std::uint32_t chain_from_end_ = 0u;
+
+    // TRACE_A0 per-call-site counters summarized once at process exit.
+    struct A0Site {
+        std::uint32_t pc;
+        std::uint32_t ra;
+        std::uint64_t count;
+    };
+    std::vector<A0Site> a0_sites_;
+    bool a0_summary_installed_ = false;
+
+    // Diagnostics counters/one-shot latches (formerly function-local statics).
+    std::uint64_t trace_pc_logged_ = 0u;
+    std::uint64_t trace_ra_logged_ = 0u;
+    std::uint64_t trace_uid_logged_ = 0u;
+    std::uint64_t drain_checks_ = 0u;
+    std::uint32_t scene_trace_logged_ = 0u;
+    bool title_caller_logged_ = false;
+    bool title_archive_dumped_ = false;
+    std::uint64_t scene_caller_logged_ = 0u;
+    std::uint64_t chain_from_logged_ = 0u;
+    std::uint64_t chain_pc_logged_ = 0u;
+    std::uint64_t trace_ret_logged_ = 0u;
+    std::uint64_t chain_ret_logged_ = 0u;
 
     Scheduler &scheduler_;
     const std::uint64_t &present_count_;
@@ -149,7 +311,7 @@ private:
     const character_creation::CharacterCreationFeature &character_creation_;
     ArchiveInspector inspect_archive_ = nullptr;
 
-    // Scene/watch trace state.
+    // Scene/container watch state.
     std::uint32_t scene_watch_address_ = 0u;
     std::uint32_t scene_watch_value_ = 0xFFFFFFFFu;
     std::uint32_t asset_owner_ = 0u;
@@ -162,7 +324,6 @@ private:
     bool scenario_restore_attempted_ = false;
     bool actor_append_done_ = false;
     std::uint32_t retired_field_triggers_ = 0u;
-    std::uint32_t captured_target_ = 0u;
 
     static FieldFeature *s_active_;
 };
