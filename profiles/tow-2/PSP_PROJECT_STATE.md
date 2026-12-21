@@ -155,6 +155,36 @@ Last verified result:
 - Verified: `Tow2Native` builds; 300k-dispatch smoke run with
   `PSPRECOMP_TOW2_FIELD_CONTROL=1` reaches the expected dispatch-limit stop.
 
+## Remaining host decoupling completed (2026-12-21)
+
+- Added `host/features/tow2_skit.{hpp,cpp}` (`SkitFeature`): skit advance
+  pacing model and SKIT_DIAG diagnostics moved out of the display handler.
+- Added `host/features/tow2_diagnostics.{hpp,cpp}` (`DiagnosticsFeature`):
+  dispatch/chained tracing hooks (moved out of `FieldFeature`), per-frame
+  memory probes (MEM_DIFF, INPUT_STATE, WATCH32, SCAN_WORD_AT, DUMP_AT),
+  generated-function diagnostic overrides, startup scans and `report_threads`.
+- Added `host/kernel/tow2_kernel.{hpp,cpp}` (`KernelCore`): owns
+  `MemoryPartitions`, `Scheduler` and `KernelObjects` as members and registers
+  SysMemUserForUser/Kernel_Library/ThreadManForUser HLE, starvation/vblank
+  preemption and thread-deletion callbacks. `tow2_hle.cpp` now owns one
+  `KernelCore` instead of three globals.
+- Added `host/features/tow2_audio.{hpp,cpp}` (`AudioFeature`): owns sceAudio
+  channels, the sceSasCore VAG/ADSR mixer, sceAtrac3plus streams and the
+  music-task retirement model.
+- Added `host/features/tow2_io.{hpp,cpp}` (`IoFeature`): owns IoFileMgr,
+  ModuleMgr/libfile, sceUmdUser, raw UMD sector I/O, path translation and
+  EZBIND archive indexing.
+- Added `host/tow2_libfont.{hpp,cpp}` (`LibFontFeature`): moved the sceLibFont
+  guest HLE and font state beside the host rasterizers.
+- Renamed the GE host layer from the copied `vcs` namespace/files to `tow2`
+  (`tow2_ge_renderer`, `tow2_ge_gpu_backend`, `tow2_ge_config`,
+  `tow2_ge_project2dfx`, `tow2_ge_fps_overlay`, `tow2_ge_stubs`) and split the
+  vertex/matrix transform state into `ge/tow2_ge_vertex.cpp` with a shared
+  `tow2_ge_math.hpp`. The large rasterizer/GPU/texture body remains in
+  `tow2_ge_renderer.cpp` for a follow-up unit split.
+- Verified after each extraction: `Tow2Native` builds and 100k/300k-dispatch
+  smoke runs reach the expected dispatch-limit stop with the same diagnostics.
+
 ## AOT coverage audit — nothing left to recompile (2026-12-13)
 
 Checked whether any guest function is still missing from the corpus before

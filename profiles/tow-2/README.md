@@ -40,8 +40,10 @@ profiles/tow-2/
   CMakeLists.txt   Profile build wiring and the tow2_generate target
   generated/       AOT C++ corpus (checked in once generated)
   host/            Profile HLE, bootstrap, renderer/audio/input
-  host/kernel/     Kernel classes: memory partitions, scheduler, kernel objects
-  host/features/   Per-feature modules: title, movie, pad input, charmake, field
+  host/kernel/     KernelCore + memory partitions, scheduler, kernel objects
+  host/features/   Feature modules: title, movie, pad, charmake, field, skit,
+                   diagnostics, audio, io
+  host/ge/         tow2_ge renderer units (renderer, vertex, GPU backend, config)
   scripts/         build, play and corpus-generation entry points
   game/            Local EBOOT/ISO (git-ignored)
   analysis/        Local analyzer output (git-ignored)

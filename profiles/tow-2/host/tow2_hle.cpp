@@ -49,24 +49,16 @@
 // ToW2 HLE core
 // ============================================================================
 //
-// This translation unit owns the remaining host-side PSP OS emulation for the
-// Tales of the World: Radiant Mythology 2 profile and wires the kernel
-// subsystem classes together:
+// This translation unit is the slim ToW2 HLE core. It owns the feature
+// instances and registers the remaining boot/display contracts:
 //
-//   * kernel classes (host/kernel/): MemoryPartitions (guest allocation arena),
-//     Scheduler (threads, priorities, delays, ready queue, thread end waits)
-//     and KernelObjects (semaphores, mutexes, event flags, mailboxes,
-//     callbacks, SleepSema/vblank model);
-//   * IoFileMgr (guest files under the game root, raw UMD sector reads, EZBIND
-//     archive indexing), ModuleMgr (main EBOOT + libfile.prx), sceLibFont
-//     (guest font contract backed by the host rasterizer),
-//   * the PS2/PSP audio HLE (sceAudio ports, sceSasCore VAG/ADSR mixer,
-//     sceAtrac3plus streaming) on top of the host audio backend,
-//   * display/boot HLE (framebuffer selection, vblank waits, input, GE list
-//     enqueue/sync stubs forwarded to tow2_ge.cpp),
-//   * the remaining game-specific diagnostics and reverse-engineering models
-//     that have not been moved into a feature module yet (skit pacing, other
-//     tracing hooks).
+//   * KernelCore (host/kernel/tow2_kernel.*) owns MemoryPartitions, Scheduler
+//     and KernelObjects and registers SysMemUserForUser / ThreadManForUser;
+//   * display/boot HLE: framebuffer selection, vblank waits, input, GE list
+//     enqueue/sync stubs forwarded to tow2_ge.cpp, power/clock/stdio/utility
+//     answers and miscellaneous NID shims;
+//   * feature modules own the game-flow models, audio/IO/font HLE and the
+//     reverse-engineering diagnostics (one class instance per module below).
 //
 // Dedicated feature modules live under host/features/ (each exposes a class
 // with private state; the core owns one instance of each):
