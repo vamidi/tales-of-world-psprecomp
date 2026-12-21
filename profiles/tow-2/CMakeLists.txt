@@ -35,6 +35,7 @@ set(TOW2_HOST_SOURCES
     host/features/tow2_diagnostics.cpp
     host/features/tow2_skit.cpp
     host/features/tow2_audio.cpp
+    host/features/tow2_io.cpp
     host/tow2_libfont.cpp
     host/tow2_audio_mix.cpp
     host/tow2_mpeg.cpp

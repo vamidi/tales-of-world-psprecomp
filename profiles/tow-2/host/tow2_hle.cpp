@@ -6,6 +6,7 @@
 #include "features/tow2_character_creation.hpp"
 #include "features/tow2_field.hpp"
 #include "features/tow2_audio.hpp"
+#include "features/tow2_io.hpp"
 #include "features/tow2_diagnostics.hpp"
 #include "features/tow2_skit.hpp"
 #include "tow2_isolated_aot.hpp"
@@ -13,7 +14,6 @@
 #include "kernel/tow2_memory_partitions.hpp"
 #include "kernel/tow2_scheduler.hpp"
 
-#include "tow2_ezbind.hpp"
 #include "tow2_ge.hpp"
 #include "tow2_hostfont.hpp"
 #include "tow2_libfont.hpp"
@@ -82,6 +82,7 @@
 //   tow2_diagnostics.{hpp,cpp}    tracing hooks and reverse-engineering probes.
 //   tow2_skit.{hpp,cpp}           skit advance pacing model and diagnostics.
 //   tow2_audio.{hpp,cpp}          sceAudio/sceSasCore/sceAtrac3plus HLE.
+//   tow2_io.{hpp,cpp}             IoFileMgr/ModuleMgr/EZBIND/UMD HLE.
 //   tow2_libfont.{hpp,cpp}        sceLibFont guest HLE over the host rasterizer.
 // Shared helpers: tow2_env.hpp (getenv_s wrapper), tow2_isolated_aot.*
 // (synchronous isolated guest calls used by probes/models). Kernel subsystem
@@ -114,68 +115,6 @@ namespace {
 // Top-of-user-RAM and module-start stack constants live in
 // kernel/tow2_scheduler.cpp. Title-screen thread entry addresses and state
 // live in features/tow2_title_screen.cpp.
-
-// Secondary plain-ELF module: libfile.prx is loaded and executed at a free
-// kernel-area base instead of being HLE-stubbed.
-// libfile.prx is a plain ELF module loaded at 0x08000000 (its 64 KiB stack
-// grows down from 0x08040000). It is executed natively; the HLE wrapper at
-// NID 0xD8E69C7D calls its export at base+0x10 with gp set to g_libfile_gp.
-constexpr std::uint32_t kLibfileBase = 0x08000000u;
-constexpr std::uint32_t kLibfileStackTop = 0x08040000u;
-constexpr std::uint32_t kLibfileStackSize = 0x00020000u;
-std::uint32_t g_libfile_gp = 0;         // guest gp for libfile.prx
-std::uint32_t g_libfile_stack_top = 0;  // current stack top for its calls
-bool g_libfile_loaded = false;          // module_start/relocation done
-
-// Kernel subsystems: partition arena, thread scheduler and kernel objects.
-// The scheduler uses the partition bump pointer as its stack floor; kernel
-// objects block and wake threads through the scheduler.
-MemoryPartitions g_partitions;
-Scheduler g_scheduler(g_partitions);
-KernelObjects g_kernel(g_scheduler);
-
-// Open guest file descriptor backed by a host ifstream.
-//   device - true for the raw UMD block device "disc0:" (reads count 2048-byte
-//            sectors and are served from the ISO image, see umd_image_path)
-//   async_result - completion value returned by sceIoWaitAsyncCB/poll
-struct FileHandle {
-    std::ifstream stream;
-    std::uint64_t size{};      // file size in bytes (from host filesystem)
-    std::uint64_t position{};  // current read/write offset
-    std::string psp_path;      // PSP path used to open (diagnostics/ezbind)
-    std::int64_t async_result{0};
-    bool writable{};           // O_WRONLY/O_RDWR open
-    bool device{};             // raw disc0: sector device
-};
-
-std::unordered_map<std::int32_t, FileHandle> g_files;
-std::int32_t g_next_fd = 3;
-std::uint64_t g_read_diag_count = 0;
-std::uint64_t g_lseek_diag_count = 0;
-
-// EZBIND archives opened by the guest, parsed natively so the host can resolve
-// entries without re-running the guest container parser.
-std::unordered_map<std::string, tow2::EzbindArchive> g_ezbind_archives;
-
-// Open directory handle for sceIoDopen/Dread/Dclose.
-struct DirHandle {
-    std::vector<std::filesystem::directory_entry> entries;
-    std::size_t next{}; // next entry index to return
-};
-
-std::unordered_map<std::int32_t, DirHandle> g_dirs;
-std::int32_t g_next_dir_fd = 0x100;
-
-// A guest PRX/module registered through ModuleMgrForUser. Only the path is
-// tracked; the main EBOOT and libfile.prx are the modules executed natively.
-struct LoadedModule {
-    std::string path;
-};
-
-std::unordered_map<std::int32_t, LoadedModule> g_loaded_modules;
-std::int32_t g_next_module_uid = 0x700;
-
-std::uint32_t g_module_end = psprecomp::kDefaultPspUserLoadBase;
 
 // Boot-level display state. The real GE interpreter/presenter arrives in a
 // later phase; these values let the guest configure a framebuffer now.
@@ -212,6 +151,13 @@ bool module_diag() {
 
 std::uint64_t g_present_count = 0u;
 
+// Kernel subsystems: partition arena, thread scheduler and kernel objects.
+// The scheduler uses the partition bump pointer as its stack floor; kernel
+// objects block and wake threads through the scheduler.
+MemoryPartitions g_partitions;
+Scheduler g_scheduler(g_partitions);
+KernelObjects g_kernel(g_scheduler);
+
 // Host services owned by this HLE core. They have no static mutable globals of
 // their own; all feature state lives inside these instances and is configured
 // in register_hle()/register_overrides() before the runtime starts.
@@ -219,6 +165,8 @@ features::pad_input::PadInputFeature g_pad_input;
 features::intro_movie::IntroMovieFeature g_intro_movie;
 features::title_screen::TitleScreenFeature g_title_screen(g_scheduler, g_partitions);
 features::character_creation::CharacterCreationFeature g_character_creation(g_scheduler);
+features::io::IoFeature g_io(g_scheduler, g_intro_movie, g_character_creation,
+                             g_title_screen);
 features::field::FieldFeature g_field(g_scheduler, g_present_count,
                                       g_character_creation);
 features::diagnostics::DiagnosticsFeature g_diagnostics(
@@ -229,8 +177,6 @@ features::audio::AudioFeature g_audio(g_scheduler, g_present_count);
 LibFontFeature g_libfont(g_scheduler);
 
 constexpr std::uint32_t kIsolatedReturnSentinel = 0xDEADBEEFu;
-void inspect_ezbind_archive(const std::filesystem::path &host_path,
-                            const std::string &psp_path);
 // GE finish callback registered through sceGeSetCallback. The guest render
 // loop arms one and then sleeps waiting for the signal, so a sync must invoke
 // it or the first title frame is also the last.
@@ -413,533 +359,6 @@ void delete_thread(psprecomp::Runtime &runtime, psprecomp::AllegrexContext &ctx)
 }
 
 // ---------------------------------------------------------------------------
-// IoFileMgrForUser
-// ---------------------------------------------------------------------------
-
-bool is_device_root(const std::string &psp_path) {
-    const auto colon = psp_path.find(':');
-    if (colon == std::string::npos) return false;
-    std::string rest = psp_path.substr(colon + 1u);
-    while (!rest.empty() && (rest.front() == '/' || rest.front() == '\\')) {
-        rest.erase(rest.begin());
-    }
-    return rest.empty();
-}
-
-const tow2::EzbindArchive *find_ezbind_archive(const std::string &psp_path) {
-    const auto it = g_ezbind_archives.find(psp_path);
-    return it == g_ezbind_archives.end() ? nullptr : &it->second;
-}
-
-void inspect_ezbind_archive(const std::filesystem::path &host_path,
-                            const std::string &psp_path) {
-    if (host_path.extension() != ".arc") return;
-    if (g_ezbind_archives.contains(psp_path)) return;
-
-    tow2::EzbindArchive archive;
-    std::string error;
-    if (!archive.load(host_path, &error)) {
-        if (file_diag()) {
-            std::cerr << "[tow2][ezbind] skip \"" << psp_path << "\": " << error
-                      << "\n";
-        }
-        return;
-    }
-
-    std::cerr << "[tow2][ezbind] archive=\"" << psp_path << "\" version="
-              << archive.version() << " entries=" << archive.entries().size()
-              << "\n";
-    for (const auto &entry : archive.entries()) {
-        std::cerr << "[tow2][ezbind]   " << entry.name << " off="
-                  << entry.data_offset << " size=" << entry.size << " hash="
-                  << psprecomp::hex32(entry.hash) << "\n";
-    }
-    g_ezbind_archives.emplace(psp_path, std::move(archive));
-}
-
-std::filesystem::path umd_image_path(psprecomp::Runtime &runtime) {    if (const char *configured = tow2::env_value("PSPRECOMP_TOW2_ISO");
-        configured != nullptr && *configured != '\0') {
-        return std::filesystem::path(configured);
-    }
-    return runtime.game_root().parent_path() / "tow2.iso";
-}
-
-std::int32_t open_host_file(psprecomp::Runtime &runtime, const std::string &psp_path,
-                            std::uint32_t flags) {
-    if (is_device_root(psp_path)) {
-        const std::filesystem::path image = umd_image_path(runtime);
-        std::error_code device_error;
-        if (!std::filesystem::is_regular_file(image, device_error)) {
-            if (file_diag()) {
-                std::cerr << "[tow2][io] device ENOENT \"" << psp_path << "\" -> "
-                          << image.string() << "\n";
-            }
-            return 0x80010002;
-        }
-        FileHandle handle{};
-        handle.stream.open(image, std::ios::binary);
-        if (!handle.stream) return 0x80010001;
-        handle.size = std::filesystem::file_size(image, device_error);
-        handle.position = 0;
-        handle.psp_path = psp_path;
-        handle.device = true;
-        const std::int32_t fd = g_next_fd++;
-        g_files.emplace(fd, std::move(handle));
-        if (file_diag()) {
-            std::cerr << "[tow2][io] open device fd=" << fd
-                      << " image=\"" << image.string() << "\" size="
-                      << g_files[fd].size << "\n";
-        }
-        return fd;
-    }
-
-    const std::filesystem::path host_path = runtime.translate_path(psp_path);
-    std::error_code error;
-    if (!std::filesystem::is_regular_file(host_path, error)) {
-        if (file_diag()) {
-            std::cerr << "[tow2][io] open ENOENT \"" << psp_path << "\" -> "
-                      << host_path.string() << "\n";
-        }
-        return 0x80010002; // ENOENT
-    }
-    FileHandle handle{};
-    handle.stream.open(host_path, std::ios::binary);
-    if (!handle.stream) return 0x80010001; // EACCES
-    handle.size = std::filesystem::file_size(host_path, error);
-    handle.position = 0;
-    handle.psp_path = psp_path;
-    handle.writable = (flags & 3u) != 1u; // O_WRONLY or O_RDWR
-    if (host_path.extension() == ".pmf") {
-        // PSMF packets are 2048 bytes; the packet count drives ringbuffer
-        // accounting for the intro movie (features/tow2_intro_movie.cpp).
-        g_intro_movie.note_pmf_source(
-            host_path.string(), static_cast<std::uint32_t>(handle.size / 2048u));
-    }
-
-    const std::int32_t fd = g_next_fd++;
-    g_files.emplace(fd, std::move(handle));
-    if (file_diag()) {
-        std::cerr << "[tow2][io] open fd=" << fd << " size=" << g_files[fd].size
-                  << " \"" << psp_path << "\"\n";
-    }
-    inspect_ezbind_archive(host_path, psp_path);
-    return fd;
-}
-
-void io_open(psprecomp::Runtime &runtime, psprecomp::AllegrexContext &ctx) {
-    const std::uint32_t path_pointer = ctx.gpr[4];
-    std::string path;
-    if (path_pointer != 0u && runtime.memory().contains(path_pointer, 1u)) {
-        path = runtime.memory().read_c_string(path_pointer, 1024u);
-    }
-    const std::int32_t fd = open_host_file(runtime, path, ctx.gpr[5]);
-    ctx.set_gpr(2, static_cast<std::uint32_t>(fd));
-    if (file_diag() && fd >= 0) {
-        std::cerr << "[tow2][io] open-ra fd=" << fd
-                  << " ra=" << psprecomp::hex32(ctx.gpr[31])
-                  << " uid=" << g_scheduler.current_uid()
-                  << " path=\"" << path << "\"\n";
-    }
-}
-
-void io_open_async(psprecomp::Runtime &runtime, psprecomp::AllegrexContext &ctx) {
-    io_open(runtime, ctx);
-    const std::int32_t fd = static_cast<std::int32_t>(ctx.gpr[2]);
-    if (fd >= 0) {
-        const auto handle = g_files.find(fd);
-        if (handle != g_files.end()) handle->second.async_result = 0;
-    }
-}
-
-void io_close(psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
-    const std::int32_t fd = static_cast<std::int32_t>(ctx.gpr[4]);
-    ctx.set_gpr(2, g_files.erase(fd) == 1u ? 0u : 0x80010009u);
-}
-
-std::int32_t read_host_file(psprecomp::Runtime &runtime, std::int32_t fd,
-                            std::uint32_t buffer, std::uint32_t size,
-                            std::uint32_t caller_ra = 0u) {
-    const auto handle = g_files.find(fd);
-    if (handle == g_files.end()) return 0x80010009; // EBADF
-    if (size == 0u) return 0;
-
-    // The raw UMD device is addressed in 2048-byte sectors by this engine:
-    // sceIoRead's count is a sector count, and the return value is the number
-    // of sectors read. Normal files use byte counts.
-    constexpr std::uint64_t kSectorSize = 2048u;
-    const bool device = handle->second.device;
-    const std::uint64_t requested =
-        device ? static_cast<std::uint64_t>(size) * kSectorSize
-               : static_cast<std::uint64_t>(size);
-    if (requested > std::numeric_limits<std::uint32_t>::max() ||
-        buffer == 0u ||
-        !runtime.memory().contains(buffer, static_cast<std::size_t>(requested)))
-        return 0x80010014;
-
-    const std::uint64_t remaining =
-        handle->second.size > handle->second.position
-            ? handle->second.size - handle->second.position : 0u;
-    const std::size_t to_read =
-        static_cast<std::size_t>(std::min<std::uint64_t>(requested, remaining));
-    if (to_read == 0u) return 0;
-
-    std::vector<std::uint8_t> data(to_read);
-    handle->second.stream.clear();
-    handle->second.stream.seekg(static_cast<std::streamoff>(handle->second.position));
-    handle->second.stream.read(reinterpret_cast<char *>(data.data()),
-                               static_cast<std::streamsize>(to_read));
-    const std::size_t got = static_cast<std::size_t>(handle->second.stream.gcount());
-    if (got != 0u) {
-        runtime.memory().copy_in(buffer, std::span<const std::uint8_t>(data.data(), got));
-        handle->second.position += got;
-    }
-    if (device && got >= 1369296u &&
-        runtime.memory().contains(buffer, 8u)) {
-        const std::uint64_t start = handle->second.position - got;
-        char head[9] = {};
-        for (std::uint32_t i = 0; i < 8u; ++i) {
-            head[i] = static_cast<char>(runtime.memory().load8(buffer + i));
-        }
-        std::cerr << "[tow2][archive] raw device load start=" << start
-                  << " bytes=" << got << " buf="
-                  << psprecomp::hex32(buffer) << " head=\"" << head
-                  << "\" path=\"" << handle->second.psp_path
-                  << "\" t_us=" << g_scheduler.now_us()
-                  << " ra=" << psprecomp::hex32(caller_ra)
-                  << " uid=" << g_scheduler.current_uid() << "\n";
-        g_character_creation.note_archive_read(got);
-        g_title_screen.note_title_archive_loaded(
-            buffer, static_cast<std::uint32_t>(got));
-        if (runtime.memory().contains(buffer + 0x160u, 16u) &&
-            runtime.memory().contains(buffer + 0x26Cu, 4u)) {
-            char name[16] = {};
-            for (std::uint32_t i = 0; i < 15u; ++i) {
-                name[i] = static_cast<char>(runtime.memory().load8(buffer + 0x160u + i));
-            }
-            std::cerr << "[tow2][archive] name_table[0]=\"" << name
-                      << "\" entry_data_head="
-                      << psprecomp::hex32(runtime.memory().load32(buffer + 0x26Cu))
-                      << "\n";
-        }
-    }
-    if (file_diag() && g_read_diag_count < 24u) {        ++g_read_diag_count;
-        const Scheduler::ThreadRecord *current =
-            g_scheduler.find_thread(g_scheduler.current_uid());
-        std::cerr << "[tow2][io] read fd=" << fd << " request=" << size
-                  << (device ? " sectors" : " bytes")
-                  << " bytes=" << got << " pos=" << handle->second.position
-                  << " buf=" << psprecomp::hex32(buffer)
-                  << " ra=" << psprecomp::hex32(caller_ra)
-                  << " uid=" << g_scheduler.current_uid()
-                  << " name=\"" << (current != nullptr ? current->name : "?")
-                  << "\" path=\"" << handle->second.psp_path << "\"\n";
-    }
-    if (device)
-        return static_cast<std::int32_t>(got / kSectorSize);
-    return static_cast<std::int32_t>(got);
-}
-
-void io_read(psprecomp::Runtime &runtime, psprecomp::AllegrexContext &ctx) {
-    ctx.set_gpr(2, static_cast<std::uint32_t>(read_host_file(
-        runtime, static_cast<std::int32_t>(ctx.gpr[4]), ctx.gpr[5], ctx.gpr[6],
-        ctx.gpr[31])));
-}
-
-void io_read_async(psprecomp::Runtime &runtime, psprecomp::AllegrexContext &ctx) {
-    const std::int32_t fd = static_cast<std::int32_t>(ctx.gpr[4]);
-    const std::int32_t result = read_host_file(runtime, fd, ctx.gpr[5], ctx.gpr[6],
-                                               ctx.gpr[31]);
-    const auto handle = g_files.find(fd);
-    if (handle != g_files.end()) handle->second.async_result = result;
-    ctx.set_gpr(2, 0u);
-}
-
-void io_wait_async_cb(psprecomp::Runtime &runtime, psprecomp::AllegrexContext &ctx) {
-    const std::int32_t fd = static_cast<std::int32_t>(ctx.gpr[4]);
-    const std::uint32_t result_pointer = ctx.gpr[5];
-    const auto handle = g_files.find(fd);
-    const std::int64_t result = handle != g_files.end() ? handle->second.async_result : 0;
-    if (result_pointer != 0u && runtime.memory().contains(result_pointer, 8u)) {
-        runtime.memory().store32(result_pointer,
-                                 static_cast<std::uint32_t>(result));
-        runtime.memory().store32(result_pointer + 4u,
-                                 static_cast<std::uint32_t>(
-                                     static_cast<std::uint64_t>(result) >> 32u));
-    }
-    ctx.set_gpr(2, 0u);
-}
-
-void io_lseek(psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
-    const std::int32_t fd = static_cast<std::int32_t>(ctx.gpr[4]);
-    // MIPS o32 aligns a 64-bit argument to an even register pair: the fd is
-    // a0, the aligned SceOff occupies a2/a3, and whence is a4 (t0).
-    const std::int64_t offset = static_cast<std::int64_t>(
-        static_cast<std::uint64_t>(ctx.gpr[6]) |
-        (static_cast<std::uint64_t>(ctx.gpr[7]) << 32u));
-    const std::int32_t whence = static_cast<std::int32_t>(ctx.gpr[8]);
-    const auto handle = g_files.find(fd);
-    if (handle == g_files.end()) {
-        ctx.set_gpr(2, 0x80010009u);
-        ctx.set_gpr(3, 0u);
-        return;
-    }
-    const std::int64_t byte_offset = handle->second.device ? offset * 2048 : offset;
-    std::int64_t position = 0;
-    if (whence == 0) position = byte_offset;
-    else if (whence == 1) position = static_cast<std::int64_t>(handle->second.position) + byte_offset;
-    else position = static_cast<std::int64_t>(handle->second.size) + byte_offset;
-    if (position < 0) position = 0;
-    if (static_cast<std::uint64_t>(position) > handle->second.size) {
-        position = static_cast<std::int64_t>(handle->second.size);
-    }
-    handle->second.position = static_cast<std::uint64_t>(position);
-    handle->second.stream.clear();
-    handle->second.stream.seekg(static_cast<std::streamoff>(position));
-    if (file_diag() && g_lseek_diag_count < 24u) {
-        ++g_lseek_diag_count;
-        std::cerr << "[tow2][io] lseek fd=" << fd << " offset=" << offset
-                  << " whence=" << whence << " -> " << position
-                  << " path=\"" << handle->second.psp_path << "\"\n";
-    }
-    const std::int64_t logical_position =
-        handle->second.device ? position / 2048 : position;
-    ctx.set_gpr(2, static_cast<std::uint32_t>(static_cast<std::uint64_t>(logical_position)));
-    ctx.set_gpr(3, static_cast<std::uint32_t>(
-        static_cast<std::uint64_t>(logical_position) >> 32u));
-}
-
-void io_getstat(psprecomp::Runtime &runtime, psprecomp::AllegrexContext &ctx) {
-    const std::uint32_t path_pointer = ctx.gpr[4];
-    const std::uint32_t stat_pointer = ctx.gpr[5];
-    std::string path;
-    if (path_pointer != 0u && runtime.memory().contains(path_pointer, 1u)) {
-        path = runtime.memory().read_c_string(path_pointer, 1024u);
-    }
-    if (is_device_root(path)) {
-        const std::filesystem::path image = umd_image_path(runtime);
-        std::error_code device_error;
-        const std::uint64_t size = std::filesystem::is_regular_file(image, device_error)
-            ? std::filesystem::file_size(image, device_error) : 0u;
-        if (stat_pointer == 0u || !runtime.memory().contains(stat_pointer, 88u)) {
-            ctx.set_gpr(2, 0x80010014u);
-            return;
-        }
-        runtime.memory().zero(stat_pointer, 88u);
-        runtime.memory().store32(stat_pointer, 0x21FFu);
-        runtime.memory().store32(stat_pointer + 8u,
-                                 static_cast<std::uint32_t>(size));
-        runtime.memory().store32(stat_pointer + 12u,
-                                 static_cast<std::uint32_t>(size >> 32u));
-        ctx.set_gpr(2, 0u);
-        return;
-    }
-
-    const std::filesystem::path host_path = runtime.translate_path(path);
-    std::error_code error;
-    const bool directory = std::filesystem::is_directory(host_path, error);
-    const bool regular = std::filesystem::is_regular_file(host_path, error);
-    if (!directory && !regular) {
-        ctx.set_gpr(2, 0x80010002u);
-        return;
-    }
-    if (stat_pointer == 0u || !runtime.memory().contains(stat_pointer, 88u)) {
-        ctx.set_gpr(2, 0x80010014u);
-        return;
-    }
-    const std::uint64_t size = regular
-        ? std::filesystem::file_size(host_path, error) : 0u;
-    runtime.memory().zero(stat_pointer, 88u);
-    runtime.memory().store32(stat_pointer, directory ? 0x11FFu : 0x21FFu);
-    runtime.memory().store32(stat_pointer + 8u, static_cast<std::uint32_t>(size));
-    runtime.memory().store32(stat_pointer + 12u,
-                             static_cast<std::uint32_t>(size >> 32u));
-    ctx.set_gpr(2, 0u);
-}
-
-void io_dopen(psprecomp::Runtime &runtime, psprecomp::AllegrexContext &ctx) {
-    const std::uint32_t path_pointer = ctx.gpr[4];
-    std::string path;
-    if (path_pointer != 0u && runtime.memory().contains(path_pointer, 1u)) {
-        path = runtime.memory().read_c_string(path_pointer, 1024u);
-    }
-    const std::filesystem::path host_path = runtime.translate_path(path);
-    std::error_code error;
-    if (!std::filesystem::is_directory(host_path, error)) {
-        ctx.set_gpr(2, 0x80010002u);
-        return;
-    }
-    DirHandle handle{};
-    for (const auto &entry : std::filesystem::directory_iterator(host_path, error)) {
-        handle.entries.push_back(entry);
-    }
-    const std::int32_t uid = g_next_dir_fd++;
-    g_dirs.emplace(uid, std::move(handle));
-    ctx.set_gpr(2, static_cast<std::uint32_t>(uid));
-}
-
-void io_dread(psprecomp::Runtime &runtime, psprecomp::AllegrexContext &ctx) {
-    const std::int32_t uid = static_cast<std::int32_t>(ctx.gpr[4]);
-    const std::uint32_t entry_pointer = ctx.gpr[5];
-    const auto handle = g_dirs.find(uid);
-    if (handle == g_dirs.end() || handle->second.next >= handle->second.entries.size()) {
-        ctx.set_gpr(2, 0u);
-        return;
-    }
-    if (entry_pointer == 0u || !runtime.memory().contains(entry_pointer, 352u)) {
-        ctx.set_gpr(2, 0x80010014u);
-        return;
-    }
-    const std::filesystem::directory_entry &entry =
-        handle->second.entries[handle->second.next++];
-    std::error_code error;
-    const bool directory = entry.is_directory(error);
-    const std::uint64_t size = entry.is_regular_file(error)
-        ? entry.file_size(error) : 0u;
-    runtime.memory().zero(entry_pointer, 352u);
-    runtime.memory().store32(entry_pointer, directory ? 0x11FFu : 0x21FFu);
-    runtime.memory().store32(entry_pointer + 8u, static_cast<std::uint32_t>(size));
-    runtime.memory().store32(entry_pointer + 12u,
-                             static_cast<std::uint32_t>(size >> 32u));
-    const std::string name = entry.path().filename().string();
-    std::vector<std::uint8_t> bytes(name.begin(), name.end());
-    bytes.push_back(0u);
-    if (bytes.size() > 256u) bytes.resize(256u);
-    runtime.memory().copy_in(entry_pointer + 88u, bytes);
-    ctx.set_gpr(2, 1u);
-}
-
-void io_dclose(psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
-    const std::int32_t uid = static_cast<std::int32_t>(ctx.gpr[4]);
-    ctx.set_gpr(2, g_dirs.erase(uid) == 1u ? 0u : 0x80010009u);
-}
-
-void io_devctl(psprecomp::Runtime &runtime, psprecomp::AllegrexContext &ctx) {
-    const std::uint32_t out_pointer = ctx.gpr[8];
-    const std::uint32_t out_size = ctx.gpr[9];
-    if (out_pointer != 0u && out_size != 0u &&
-        runtime.memory().contains(out_pointer, out_size)) {
-        runtime.memory().zero(out_pointer, out_size);
-    }
-    if (file_diag()) {
-        std::cerr << "[tow2][io] devctl cmd=" << psprecomp::hex32(ctx.gpr[5])
-                  << " out_size=" << out_size << "\n";
-    }
-    ctx.set_gpr(2, 0u);
-}
-
-void io_ioctl(psprecomp::Runtime &runtime, psprecomp::AllegrexContext &ctx) {
-    const std::uint32_t out_pointer = ctx.gpr[8];
-    const std::uint32_t out_size = ctx.gpr[9];
-    if (out_pointer != 0u && out_size != 0u &&
-        runtime.memory().contains(out_pointer, out_size)) {
-        runtime.memory().zero(out_pointer, out_size);
-    }
-    ctx.set_gpr(2, 0u);
-}
-
-void io_write(psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
-    const std::int32_t fd = static_cast<std::int32_t>(ctx.gpr[4]);
-    const auto handle = g_files.find(fd);
-    if (handle == g_files.end()) {
-        ctx.set_gpr(2, 0x80010009u);
-        return;
-    }
-    ctx.set_gpr(2, handle->second.writable ? ctx.gpr[6] : 0x80010001u);
-}
-
-void io_rename(psprecomp::Runtime &runtime, psprecomp::AllegrexContext &ctx) {
-    const std::uint32_t old_pointer = ctx.gpr[4];
-    const std::uint32_t new_pointer = ctx.gpr[5];
-    std::string old_path;
-    std::string new_path;
-    if (old_pointer != 0u && runtime.memory().contains(old_pointer, 1u))
-        old_path = runtime.memory().read_c_string(old_pointer, 1024u);
-    if (new_pointer != 0u && runtime.memory().contains(new_pointer, 1u))
-        new_path = runtime.memory().read_c_string(new_pointer, 1024u);
-    std::error_code error;
-    std::filesystem::rename(runtime.translate_path(old_path),
-                            runtime.translate_path(new_path), error);
-    ctx.set_gpr(2, error ? 0x80010005u : 0u);
-}
-
-// ---------------------------------------------------------------------------
-// ModuleMgrForUser
-// ---------------------------------------------------------------------------
-
-void load_module(psprecomp::Runtime &runtime, psprecomp::AllegrexContext &ctx) {
-    const std::uint32_t path_pointer = ctx.gpr[4];
-    std::string path;
-    if (path_pointer != 0u && runtime.memory().contains(path_pointer, 1u)) {
-        path = runtime.memory().read_c_string(path_pointer, 1024u);
-    }
-    const std::int32_t uid = g_next_module_uid++;
-    g_loaded_modules.emplace(uid, LoadedModule{path});
-    if (module_diag()) {
-        std::cerr << "[tow2][module] load uid=" << uid << " path=\"" << path
-                  << "\" flags=" << psprecomp::hex32(ctx.gpr[5]) << "\n";
-    }
-    ctx.set_gpr(2, static_cast<std::uint32_t>(uid));
-}
-
-void start_module(psprecomp::Runtime &runtime, psprecomp::AllegrexContext &ctx) {
-    const std::int32_t uid = static_cast<std::int32_t>(ctx.gpr[4]);
-    const std::uint32_t status_pointer = ctx.gpr[7];
-    if (status_pointer != 0u && runtime.memory().contains(status_pointer, 4u)) {
-        runtime.memory().store32(status_pointer, 0u);
-    }
-    if (module_diag()) {
-        std::cerr << "[tow2][module] start uid=" << uid << "\n";
-    }
-    ctx.set_gpr(2, 0u);
-}
-
-void stop_module(psprecomp::Runtime &runtime, psprecomp::AllegrexContext &ctx) {
-    const std::uint32_t status_pointer = ctx.gpr[7];
-    if (status_pointer != 0u && runtime.memory().contains(status_pointer, 4u)) {
-        runtime.memory().store32(status_pointer, 0u);
-    }
-    ctx.set_gpr(2, 0u);
-}
-
-void unload_module(psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
-    const std::int32_t uid = static_cast<std::int32_t>(ctx.gpr[4]);
-    ctx.set_gpr(2, g_loaded_modules.erase(uid) == 1u ? 0u : 0x80020130u);
-}
-
-void stop_unload_self_module_with_status(psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
-    ctx.set_gpr(2, 0u);
-}
-
-// Load and register the plain-ELF libfile.prx secondary module.
-void load_libfile_module(psprecomp::Runtime &runtime, const std::filesystem::path &path) {
-    if (g_libfile_loaded) return;
-    std::error_code error;
-    if (!std::filesystem::is_regular_file(path, error)) {
-        std::cerr << "[tow2][module] libfile.prx not found: " << path.string() << "\n";
-        return;
-    }
-    auto elf = psprecomp::Elf32Image::from_file(path);
-    const auto stats = elf.load_and_relocate(runtime.memory(), kLibfileBase);
-    if (stats.unsupported != 0u || stats.invalid != 0u) {
-        std::cerr << "[tow2][module] libfile relocation failed: unsupported="
-                  << stats.unsupported << " invalid=" << stats.invalid << "\n";
-        return;
-    }
-    const auto module = elf.find_module_info(runtime.memory(), kLibfileBase);
-    if (!module) {
-        std::cerr << "[tow2][module] libfile module info not found\n";
-        return;
-    }
-    g_libfile_gp = module->gp;
-    g_libfile_stack_top = kLibfileStackTop;
-    runtime.memory().zero(kLibfileStackTop - kLibfileStackSize, kLibfileStackSize);
-    psprecomp::libfile_register_generated_functions(runtime);
-    g_libfile_loaded = true;
-    std::cerr << "[tow2][module] libfile loaded base=" << psprecomp::hex32(kLibfileBase)
-              << " gp=" << psprecomp::hex32(g_libfile_gp) << "\n";
-}
-
-// ---------------------------------------------------------------------------
 // sceUtility system parameters and the non-interactive savedata dialog
 // ---------------------------------------------------------------------------
 
@@ -1005,15 +424,15 @@ void register_overrides(psprecomp::Runtime &runtime) {
 }
 
 void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
-    g_diagnostics.set_archive_inspector(&inspect_ezbind_archive);
+    g_diagnostics.set_archive_inspector(&features::io::IoFeature::inspect_archive_entry);
     g_diagnostics.register_hooks();
     // Title screen: reserved thread entries, GE draw stub and the
     // movie-ended handoff live in features/tow2_title_screen.cpp.
     g_title_screen.register_hle(runtime);
     g_partitions.reset(user_arena_start);
-    g_module_end = user_arena_start;
+    g_io.set_module_end(user_arena_start);
     g_diagnostics.run_startup_probes(runtime, user_arena_start);
-    load_libfile_module(runtime,
+    g_io.load_libfile_module(runtime,
         runtime.game_root() / "PSP_GAME/USRDIR/module/libfile.prx");
     g_title_screen.set_mount_thread_uid(-1);
     g_scheduler.initialize(runtime);
@@ -1689,49 +1108,7 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
             ctx.set_gpr(2, count);
         });
 
-    runtime.register_hle("IoFileMgrForUser", 0x109F50BCu, // sceIoOpen
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { io_open(rt, ctx); });
-    runtime.register_hle("IoFileMgrForUser", 0x89AA9906u, // sceIoOpenAsync
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { io_open_async(rt, ctx); });
-    runtime.register_hle("IoFileMgrForUser", 0x810C4BC3u, // sceIoClose
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { io_close(rt, ctx); });
-    runtime.register_hle("IoFileMgrForUser", 0x6A638D83u, // sceIoRead
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { io_read(rt, ctx); });
-    runtime.register_hle("IoFileMgrForUser", 0xA0B5A7C2u, // sceIoReadAsync
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { io_read_async(rt, ctx); });
-    runtime.register_hle("IoFileMgrForUser", 0x35DBD746u, // sceIoWaitAsyncCB
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { io_wait_async_cb(rt, ctx); });
-    runtime.register_hle("IoFileMgrForUser", 0x27EB27B8u, // sceIoLseek
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { io_lseek(rt, ctx); });
-    runtime.register_hle("IoFileMgrForUser", 0xACE946E8u, // sceIoGetstat
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { io_getstat(rt, ctx); });
-    runtime.register_hle("IoFileMgrForUser", 0xB29DDF9Cu, // sceIoDopen
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { io_dopen(rt, ctx); });
-    runtime.register_hle("IoFileMgrForUser", 0xE3EB004Cu, // sceIoDread
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { io_dread(rt, ctx); });
-    runtime.register_hle("IoFileMgrForUser", 0xEB092469u, // sceIoDclose
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { io_dclose(rt, ctx); });
-    runtime.register_hle("IoFileMgrForUser", 0x54F5FB11u, // sceIoDevctl
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { io_devctl(rt, ctx); });
-    runtime.register_hle("IoFileMgrForUser", 0x63632449u, // sceIoIoctl
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { io_ioctl(rt, ctx); });
-    runtime.register_hle("IoFileMgrForUser", 0x42EC03ACu, // sceIoWrite
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { io_write(rt, ctx); });
-    runtime.register_hle("IoFileMgrForUser", 0x779103A0u, // sceIoRename
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { io_rename(rt, ctx); });
-
-    runtime.register_hle("ModuleMgrForUser", 0x977DE386u, // sceKernelLoadModule
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { load_module(rt, ctx); });
-    runtime.register_hle("ModuleMgrForUser", 0x50F0C1ECu, // sceKernelStartModule
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { start_module(rt, ctx); });
-    runtime.register_hle("ModuleMgrForUser", 0xD1FF982Au, // sceKernelStopModule
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { stop_module(rt, ctx); });
-    runtime.register_hle("ModuleMgrForUser", 0x2E0911AAu, // sceKernelUnloadModule
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { unload_module(rt, ctx); });
-    runtime.register_hle("ModuleMgrForUser", 0x8F2DF740u, // sceKernelStopUnloadSelfModuleWithStatus
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
-            stop_unload_self_module_with_status(rt, ctx);
-        });
+    g_io.register_hle(runtime);
 
     runtime.register_hle("sceSuspendForUser", 0xEADB1BD7u, // sceKernelPowerLock
         [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
@@ -1918,30 +1295,6 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
             ctx.set_gpr(2, 0u);
         });
 
-    runtime.register_hle("libfile", 0xD8E69C7Du, // tow-2 libfile export
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
-            if (!g_libfile_loaded) {
-                ctx.set_gpr(2, 0xFFFFFFFFu);
-                return;
-            }
-            // Call the real libfile export in an isolated context. The module
-            // is loaded at kLibfileBase; its export is at base+0x10.
-            psprecomp::AllegrexContext module_ctx = ctx;
-            module_ctx.pc = kLibfileBase + 0x10u;
-            module_ctx.set_gpr(28, g_libfile_gp);
-            const std::uint32_t stack = g_libfile_stack_top - 0x100u;
-            module_ctx.set_gpr(26, stack);
-            module_ctx.set_gpr(29, stack);
-            module_ctx.set_gpr(30, stack);
-            module_ctx.set_gpr(31, kLibfileBase); // sentinel return
-            if (!rt.invoke_isolated_aot(module_ctx.pc, module_ctx)) {
-                ctx.set_gpr(2, 0xFFFFFFFFu);
-                return;
-            }
-            ctx.set_gpr(2, module_ctx.gpr[2]);
-            ctx.set_gpr(3, module_ctx.gpr[3]);
-        });
-
     g_libfont.register_hle(runtime);
 
     runtime.register_hle("scePower", 0x04B7766Eu, // scePowerRegisterCallback
@@ -1953,22 +1306,6 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
             ctx.set_gpr(2, 0u);
         });
 
-    // The disc is modelled as permanently present/ready/readable.
-    runtime.register_hle("sceUmdUser", 0xAEE7404Du, // sceUmdRegisterUMDCallBack
-        [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) { ctx.set_gpr(2, 0u); });
-    runtime.register_hle("sceUmdUser", 0x46EBB729u, // sceUmdCheckMedium
-        [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) { ctx.set_gpr(2, 1u); });
-    runtime.register_hle("sceUmdUser", 0x6B4A146Cu, // sceUmdGetDriveStat
-        [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) { ctx.set_gpr(2, 0x32u); });
-    runtime.register_hle("sceUmdUser", 0x8EF08FCEu, // sceUmdWaitDriveStat
-        [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) { ctx.set_gpr(2, 0u); });
-    runtime.register_hle("sceUmdUser", 0x4A9E5E29u, // sceUmdWaitDriveStatCB
-        [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) { ctx.set_gpr(2, 0u); });
-    runtime.register_hle("sceUmdUser", 0x6AF9B50Au, // sceUmdWaitDriveStatWithTimer
-        [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) { ctx.set_gpr(2, 0u); });
-    runtime.register_hle("sceUmdUser", 0xC6183D47u, // sceUmdActivate
-        [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) { ctx.set_gpr(2, 0u); });
-
     runtime.register_hle("LoadExecForUser", 0x4AC57943u, // sceKernelRegisterExitCallback
         [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
             ctx.set_gpr(2, 0u);
@@ -1976,18 +1313,6 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
     runtime.register_hle("LoadExecForUser", 0x05572A5Fu, // sceKernelExitGame
         [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &) {
             rt.stop("sceKernelExitGame");
-        });
-
-    runtime.register_hle("ModuleMgrForUser", 0xF0A26395u, // sceKernelGetModuleId
-        [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
-            ctx.set_gpr(2, 1u);
-        });
-    runtime.register_hle("ModuleMgrForUser", 0xD8B73127u, // sceKernelGetModuleIdByAddress
-        [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
-            const std::uint32_t address = ctx.gpr[4];
-            const bool in_main_module =
-                address >= psprecomp::kDefaultPspUserLoadBase && address < g_module_end;
-            ctx.set_gpr(2, in_main_module ? 1u : 0x80020130u);
         });
 
     const std::uint64_t interval = Scheduler::timeslice_interval();
