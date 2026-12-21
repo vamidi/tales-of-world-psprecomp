@@ -5,6 +5,7 @@
 #include "features/tow2_title_screen.hpp"
 #include "features/tow2_character_creation.hpp"
 #include "features/tow2_field.hpp"
+#include "features/tow2_skit.hpp"
 #include "tow2_isolated_aot.hpp"
 #include "kernel/tow2_kernel_objects.hpp"
 #include "kernel/tow2_memory_partitions.hpp"
@@ -78,6 +79,7 @@
 //                                 character allocation capture and traces.
 //   tow2_field.{hpp,cpp}          field/scene models (scenario restore, actor
 //                                 append, field control) and scene hooks.
+//   tow2_skit.{hpp,cpp}           skit advance pacing model and diagnostics.
 // Shared helpers: tow2_env.hpp (getenv_s wrapper), tow2_isolated_aot.*
 // (synchronous isolated guest calls used by probes/models). Kernel subsystem
 // classes live under host/kernel/.
@@ -609,6 +611,7 @@ features::title_screen::TitleScreenFeature g_title_screen(g_scheduler, g_partiti
 features::character_creation::CharacterCreationFeature g_character_creation(g_scheduler);
 features::field::FieldFeature g_field(g_scheduler, g_present_count, g_title_screen,
                                       g_character_creation);
+features::skit::SkitFeature g_skit(g_scheduler, g_present_count);
 
 constexpr std::uint32_t kIsolatedReturnSentinel = 0xDEADBEEFu;
 void inspect_ezbind_archive(const std::filesystem::path &host_path,
@@ -2892,93 +2895,7 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
                     }
                 }
             }
-            // Skit advance model: each skit line has a text object reached
-            // through the skit controller's +0x08 pointer. The standard
-            // message close path only consults fieldUI+0x704 (which the skit
-            // leaves at zero), so the text position at +0x11C never becomes
-            // -1. Once the object latches an advance request (+0x12D) and the
-            // text is revealed, retire the text so the controller can run the
-            // next command. PSPRECOMP_TOW2_SKIT_WAIT=1 keeps the true wait.
-            if (!tow2::env_present("PSPRECOMP_TOW2_SKIT_WAIT")) {
-                auto &memory = rt.memory();
-                constexpr std::uint32_t kSkitController = 0x08DA0340u;
-                if (memory.contains(kSkitController + 8u, 4u)) {
-                    const std::uint32_t object =
-                        memory.load32(kSkitController + 8u);
-                    if (object != 0u) {
-                        const std::uint32_t skitWindow = object + 0x74u;
-                        const std::uint32_t textPosition = object + 0x11Cu;
-                        const std::uint32_t advance = object + 0x12Du;
-                        const std::uint32_t textComplete = object + 0x718u;
-                        if (memory.contains(skitWindow, 4u) &&
-                            memory.contains(textPosition, 4u)) {
-                            const std::uint32_t skit =
-                                memory.load32(skitWindow);
-                            const std::uint32_t position =
-                                memory.load32(textPosition);
-                            const std::uint32_t advanceFlag =
-                                memory.load8(advance);
-                            if (skit != 0u && advanceFlag != 0u &&
-                                position != 0u &&
-                                position != 0xFFFFFFFFu) {
-                                memory.store32(textPosition, 0xFFFFFFFFu);
-                                memory.store8(advance, 0u);
-                                memory.store8(object + 0x12Cu, 0u);
-                                memory.store8(textComplete, 0u);
-                                static std::uint32_t retired = 0u;
-                                if (retired++ < 16u) {
-                                    std::cerr << "[tow2-skit] advance object="
-                                              << psprecomp::hex32(object)
-                                              << " position="
-                                              << psprecomp::hex32(position)
-                                              << " frame=" << g_present_count
-                                              << " t_us=" << g_scheduler.now_us()
-                                              << "\n";
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            // Skit state diagnostic: the opening skit blocks the whole field
-            // tick, so print the controller/line state periodically to see
-            // which wait the dialogue is parked on.
-            //   PSPRECOMP_TOW2_SKIT_DIAG=1
-            if (tow2::env_present("PSPRECOMP_TOW2_SKIT_DIAG") &&
-                g_present_count % 30u == 0u) {
-                auto &memory = rt.memory();
-                constexpr std::uint32_t kSkitController = 0x08DA0340u;
-                constexpr std::uint32_t kLeader = 0x09FA1100u;
-                const std::uint32_t object =
-                    memory.contains(kSkitController + 8u, 4u)
-                        ? memory.load32(kSkitController + 8u) : 0u;
-                std::cerr << "[tow2-skitdiag] frame=" << g_present_count
-                          << " t_us=" << g_scheduler.now_us()
-                          << " ctrl+8=" << psprecomp::hex32(object)
-                          << " ctrl+0C="
-                          << psprecomp::hex32(memory.load32(kSkitController + 0x0Cu))
-                          << " ctrl+10="
-                          << psprecomp::hex32(memory.load32(kSkitController + 0x10u))
-                          << " ctrl+14="
-                          << psprecomp::hex32(memory.load32(kSkitController + 0x14u));
-                if (object != 0u && memory.contains(object + 0x71Cu, 4u)) {
-                    std::cerr << " obj+74="
-                              << psprecomp::hex32(memory.load32(object + 0x74u))
-                              << " obj+11C="
-                              << psprecomp::hex32(memory.load32(object + 0x11Cu))
-                              << " obj+12C="
-                              << static_cast<unsigned>(memory.load8(object + 0x12Cu))
-                              << " obj+12D="
-                              << static_cast<unsigned>(memory.load8(object + 0x12Du))
-                              << " obj+718="
-                              << static_cast<unsigned>(memory.load8(object + 0x718u));
-                }
-                std::cerr << " leader+1151="
-                          << static_cast<unsigned>(memory.load8(kLeader + 4433u))
-                          << " leader+1174="
-                          << psprecomp::hex32(memory.load32(kLeader + 4468u))
-                          << "\n";
-            }
+            g_skit.on_frame(rt);
             g_field.on_frame(rt, ctx);
             if (tow2::env_present("PSPRECOMP_TOW2_PRESENT_DIAG") &&
                 (presents <= 3u || presents % 240u == 0u)) {
