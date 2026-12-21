@@ -258,6 +258,24 @@ void Scheduler::preempt_current(psprecomp::Runtime &runtime,
     (void)activate_next_thread(ctx, "timeslice");
 }
 
+std::uint32_t Scheduler::suspend_interrupts() {
+    ThreadRecord *current = find_thread(current_uid_);
+    if (current == nullptr) return 0u;
+    const std::uint32_t previous = current->interrupts_suspended ? 1u : 0u;
+    current->interrupts_suspended = true;
+    return previous;
+}
+
+void Scheduler::resume_interrupts(std::uint32_t state) {
+    ThreadRecord *current = find_thread(current_uid_);
+    if (current != nullptr) current->interrupts_suspended = state != 0u;
+}
+
+bool Scheduler::interrupts_suspended() const {
+    const ThreadRecord *current = find_thread(current_uid_);
+    return current != nullptr && current->interrupts_suspended;
+}
+
 void Scheduler::thread_return_trampoline(psprecomp::Runtime &runtime,
                                          psprecomp::AllegrexContext &ctx) {
     if (s_active_ != nullptr) s_active_->complete_current_thread(runtime, ctx);

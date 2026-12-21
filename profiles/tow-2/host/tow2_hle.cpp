@@ -138,7 +138,8 @@ KernelCore g_kernel_core;
 features::pad_input::PadInputFeature g_pad_input;
 features::intro_movie::IntroMovieFeature g_intro_movie;
 features::title_screen::TitleScreenFeature g_title_screen(g_kernel_core.scheduler(), g_kernel_core.partitions());
-features::character_creation::CharacterCreationFeature g_character_creation(g_kernel_core.scheduler());
+features::character_creation::CharacterCreationFeature g_character_creation(g_kernel_core.scheduler(),
+                                                                           g_pad_input);
 features::io::IoFeature g_io(g_kernel_core.scheduler(), g_intro_movie, g_character_creation,
                              g_title_screen);
 features::field::FieldFeature g_field(g_kernel_core.scheduler(), g_present_count,
@@ -567,8 +568,8 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
             ctx.set_gpr(2, 0u);
         });
     runtime.register_hle("sceGe_user", 0xE0D68148u, // sceGeListUpdateStallAddr
-        [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
-            tow2::ge_update_stall(ctx.gpr[4], ctx.gpr[5]);
+        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
+            tow2::ge_update_stall(rt, ctx.gpr[4], ctx.gpr[5]);
             ctx.set_gpr(2, 0u);
         });
     runtime.register_hle("sceGe_user", 0xA4FC06A4u, // sceGeSetCallback

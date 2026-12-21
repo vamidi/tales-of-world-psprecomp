@@ -47,6 +47,7 @@ set(TOW2_HOST_SOURCES
     host/tow2_window.cpp
     host/ge/tow2_ge_renderer.cpp
     host/ge/tow2_ge_vertex.cpp
+    host/ge/tow2_ge_clut.cpp
     host/ge/tow2_ge_stubs.cpp)
 
 set(TOW2_HOST_SOURCES_ABSOLUTE "")

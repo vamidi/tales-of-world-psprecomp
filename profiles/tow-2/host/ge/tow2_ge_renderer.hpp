@@ -1,6 +1,7 @@
 #pragma once
 
 #include "psprecomp/guest_memory.hpp"
+#include "tow2_ge_clut.hpp"
 
 #include <array>
 #include <cstdint>
@@ -92,6 +93,7 @@ bool test_ge_bounding_box(const psprecomp::GuestMemory &memory,
 // Vertex formats not implemented by this checkpoint are skipped while still
 // advancing the GE stream, so display-list execution remains synchronized.
 bool render_ge_primitive(psprecomp::GuestMemory &memory,
+                         const GeClutState &clut,
                          const std::array<std::uint32_t, 256> &commands,
                          const GeTransformState &transform,
                          std::uint32_t vertex_address,

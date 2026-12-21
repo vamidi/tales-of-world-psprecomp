@@ -38,17 +38,45 @@ std::uint32_t parse_hex(std::string text) {
     return value;
 }
 
+void append_extra_seeds(std::vector<std::uint32_t> &seeds,
+                        std::string_view text) {
+    std::size_t cursor = 0u;
+    while (cursor < text.size()) {
+        while (cursor < text.size() &&
+               (text[cursor] == ',' || std::isspace(static_cast<unsigned char>(text[cursor])))) {
+            ++cursor;
+        }
+        if (cursor >= text.size()) break;
+        if (text[cursor] == '#') {
+            while (cursor < text.size() && text[cursor] != '\n') ++cursor;
+            continue;
+        }
+        const std::size_t start = cursor;
+        while (cursor < text.size() && text[cursor] != ',' &&
+               !std::isspace(static_cast<unsigned char>(text[cursor]))) {
+            ++cursor;
+        }
+        if (cursor > start)
+            seeds.push_back(parse_hex(std::string(text.substr(start, cursor - start))));
+    }
+}
+
 std::vector<std::uint32_t> extra_seeds_from_env() {
     std::vector<std::uint32_t> seeds;
-    const char *text = std::getenv("PSPRECOMP_EXTRA_FUNCTIONS");
-    if (text == nullptr || *text == '\0') return seeds;
-    std::string_view remaining(text);
-    while (!remaining.empty()) {
-        const std::size_t comma = remaining.find(',');
-        const std::string_view item = remaining.substr(0, comma);
-        if (!item.empty()) seeds.push_back(parse_hex(std::string(item)));
-        if (comma == std::string_view::npos) break;
-        remaining.remove_prefix(comma + 1u);
+    if (const char *text = std::getenv("PSPRECOMP_EXTRA_FUNCTIONS");
+        text != nullptr && *text != '\0') {
+        append_extra_seeds(seeds, text);
+    }
+    if (const char *path_text = std::getenv("PSPRECOMP_EXTRA_FUNCTIONS_FILE");
+        path_text != nullptr && *path_text != '\0') {
+        std::ifstream file(path_text);
+        if (!file) {
+            throw psprecomp::Error("Cannot open extra-functions file: " +
+                                   std::string(path_text));
+        }
+        std::ostringstream contents;
+        contents << file.rdbuf();
+        append_extra_seeds(seeds, contents.str());
     }
     return seeds;
 }
@@ -472,6 +500,16 @@ std::string emit_regular(const psprecomp::DecodedInstruction &d, std::uint32_t p
         const std::uint32_t source = (d.word >> 8u) & 0x7Fu;
         const std::uint32_t operation = (d.word >> 16u) & 3u;
         out << "    ctx.execute_vfpu_vx2i(" << destination << "u, " << source << "u, "
+            << source_length << "u, " << operation << "u);\n";
+        break;
+    }
+    case psprecomp::OpcodeKind::Vi2x: {
+        const std::uint32_t size_code = ((d.word >> 7u) & 1u) | (((d.word >> 15u) & 1u) << 1u);
+        const std::uint32_t source_length = size_code + 1u;
+        const std::uint32_t destination = d.word & 0x7Fu;
+        const std::uint32_t source = (d.word >> 8u) & 0x7Fu;
+        const std::uint32_t operation = ((d.word >> 16u) & 0x1Fu) - 28u;
+        out << "    ctx.execute_vfpu_vi2x(" << destination << "u, " << source << "u, "
             << source_length << "u, " << operation << "u);\n";
         break;
     }

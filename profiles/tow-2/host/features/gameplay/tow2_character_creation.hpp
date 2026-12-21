@@ -10,14 +10,17 @@
 // Mythology 2.
 //
 // After the title screen starts the next scene, the game opens a multi-megabyte
-// character-creation archive and runs a setup wait loop while it loads. This
-// feature owns the host-side model and diagnostics for that phase:
+// character-creation archive and shows short intro text dialogs while the
+// archive read lands. This feature owns the host-side model and diagnostics for
+// that phase:
 //
 //   * the raw-archive-read completion flag (a device read of at least
 //     2,000,000 bytes marks the charmake archive as loaded),
 //   * the wait-pump override at 0x08A703D8 (generated unit 0310 entry 42),
-//     which runs the real guest pump and then clears the loading bit at
-//     wait-object+3168 when the archive has landed,
+//     which runs the real guest pump and, while the text dialog wait loop is
+//     active and the archive has landed, enables periodic synthetic Circle
+//     presses on the pad feature. The game's own text-window advance path then
+//     reveals the text, stops the dialog sound and clears wait-object+3168,
 //   * the character-object capture from the confirm allocation at 0x08A76974
 //     (generated unit 0313 entry 86): a 25520-byte allocation result is kept
 //     as the player character object for the field model,
@@ -26,7 +29,8 @@
 //
 // Guest state observed by the diagnostics
 // ---------------------------------------
-//   wait object +3168 (0x0C60)  loading flag word; bit0 = still loading
+//   wait object +3168 (0x0C60)  text-dialog wait flag (nonzero while open)
+//   wait object +3180/+3184/+3188  reveal index/counter/string queue
 //   menu object +0..+0x14       menu state words (diagnostic only)
 //   menu object +0x6394         menu cursor word (diagnostic only)
 //   manager +0x1C               charmake state word logged by WAIT_TRACE
@@ -34,8 +38,9 @@
 //
 // Environment knobs
 // -----------------
-//   PSPRECOMP_TOW2_CHARMAKE_WAIT=1       disable the pump override/model
-//   PSPRECOMP_TOW2_CHARMAKE_COMPLETE=1   force the completion model while
+//   PSPRECOMP_TOW2_CHARMAKE_WAIT=1       disable the pump override and dialog
+//                                        auto-advance model
+//   PSPRECOMP_TOW2_CHARMAKE_COMPLETE=1   force the auto-advance model while
 //                                        CHARMAKE_WAIT is also set
 //   PSPRECOMP_TOW2_CHARMAKE_WAIT_TRACE=1 enable the extra wait/sound/open
 //                                        trace overrides (also registers the
@@ -47,11 +52,16 @@
 //
 // The class owns one state instance; override callbacks are raw function
 // pointers, so the static entry trampolines forward to the active instance.
+namespace tow2::features::pad_input {
+class PadInputFeature;
+}
+
 namespace tow2::features::character_creation {
 
 class CharacterCreationFeature {
 public:
-    explicit CharacterCreationFeature(Scheduler &scheduler);
+    CharacterCreationFeature(Scheduler &scheduler,
+                             pad_input::PadInputFeature &pad_input);
     CharacterCreationFeature(const CharacterCreationFeature &) = delete;
     CharacterCreationFeature &operator=(const CharacterCreationFeature &) = delete;
 
@@ -92,7 +102,9 @@ private:
     void character_alloc(psprecomp::Runtime &runtime, psprecomp::AllegrexContext &ctx);
 
     Scheduler &scheduler_;
+    pad_input::PadInputFeature &pad_input_;
     bool archive_loaded_ = false;       // 2 MB raw archive read completed
+    std::uint32_t dialog_object_ = 0u;  // wait object whose dialog uses auto-advance
     std::uint32_t character_object_ = 0u; // 25520-byte player object
     // Diagnostic state moved out of function-local statics into the feature.
     std::uint64_t pump_seen_ = 0u;

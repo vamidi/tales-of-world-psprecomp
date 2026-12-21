@@ -136,9 +136,14 @@ void KernelCore::register_memory_hle(psprecomp::Runtime &runtime) {
         });
 
     runtime.register_hle("Kernel_Library", 0x092968F4u, // sceKernelCpuSuspendIntr
-        [this](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) { ctx.set_gpr(2, 0u); });
+        [this](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
+            ctx.set_gpr(2, scheduler_.suspend_interrupts());
+        });
     runtime.register_hle("Kernel_Library", 0x5F10D406u, // sceKernelCpuResumeIntr
-        [this](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) { ctx.set_gpr(2, 0u); });
+        [this](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
+            scheduler_.resume_interrupts(ctx.gpr[4]);
+            ctx.set_gpr(2, 0u);
+        });
 }
 
 void KernelCore::register_thread_hle(psprecomp::Runtime &runtime) {
@@ -350,6 +355,11 @@ std::uint64_t KernelCore::install_starvation_hook() {
 
 void KernelCore::starvation_preempt(psprecomp::Runtime &runtime,
                                     psprecomp::AllegrexContext &ctx) {
+    // Timed preemption is interrupt-driven: a thread inside a
+    // sceKernelCpuSuspendIntr critical section must keep the CPU until it
+    // restores interrupts. The guest allocator relies on this to keep its
+    // heap locked against another thread re-entering the allocator.
+    if (scheduler_.interrupts_suspended()) return;
     // Approximate execution-driven time and model the vblank/timer signal the
     // title's SleepSema wait depends on.
     if (vblank_sema_) {

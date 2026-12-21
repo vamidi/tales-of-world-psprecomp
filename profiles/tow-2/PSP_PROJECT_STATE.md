@@ -3305,3 +3305,71 @@ actor. Appending rows to `0x08C99738` cannot do it.
 - Verified with frame dumps: present 50 (Bandai Namco), present 200 (Namco
   logo, now red), present 2800 (title screen, correct blue/purple sky and
   green world tree).
+
+## 31. Character creation blue skin fixed: VFPU `vi2uc` family (2026-12-21)
+
+- Symptom: the tow-2 character preview rendered with blue skin, blue hair and
+  blue upper arms. Palette RAM at `0x08F2E940` / `0x08F2E9C0` was being filled
+  with `0xFC660000` followed by fifteen `0x3F800000` words before `LOADCLUT`.
+- Root cause: the palette gradient generator (`0x08A22F74` ->
+  `0x08A22634`) converts clamped floats to bytes with the VFPU pack
+  instruction `vi2uc.q S000, C010` (`0xD03C8180`). The decoder mapped
+  `(group=1, operation=28)` to a `vflush` no-op, so `S000` kept a stale
+  `0x3F800000` value and every generated palette entry became `0x3F800000`.
+  The palette overwrite itself was legitimate; the values were wrong.
+- Fix:
+  - added `OpcodeKind::Vi2x` and decode of `vi2uc` / `vi2c` / `vi2us` /
+    `vi2s` (`group=1`, `operation=28..31`);
+  - added `AllegrexContext::execute_vfpu_vi2x` with the PPSSPP/VFPU packing
+    semantics (including negative clamping for unsigned variants);
+  - added `Vi2x` AOT lowering in `tools/codegen_main.cpp`;
+  - regenerated the tow-2 corpus (567 units, 20 rewritten with `vi2x` calls).
+- Related GE fixes retained: `GeClutState` snapshots `LOADCLUT` into the
+  GE-internal palette, and the GE queue executes incremental stall slices and
+  resets per-list `offsetAddr` on enqueue.
+- Verified:
+  - `out/framework/psprecomp_tests.exe`: all tests pass, including new VI2X
+    decode, lowering and semantics coverage.
+  - `Tow2Native` builds cleanly (`BUILD OK`).
+  - 12M-dispatch capture `out/scratch/fix4-1000.png`: character face, arms,
+    hair and vest render with correct skin/cloth colors, matching PPSSPP.
+
+## 32. Character-creation crash after Start: dialog auto-advance (2026-12-21)
+
+- Symptom: after pressing Start and passing the charmake intro archive load,
+  the run intermittently crashed with a null guest dereference (for example
+  `strcmp(name, NULL)` at `0x08AA9BE4` from the model/bone lookup at
+  `0x08A50298` or unit `0023`, or a null allocator/VFS result).
+- The charmake setup shows three intro text dialogs through the
+  `c2dCmnTextWindow::wait()` loop at `0x089FB424`. The wait object field at
+  `+3168` is the dialog-open flag, not an archive-loading flag. The old
+  workaround wrote zero directly into `[wait+3168]` from the pump override
+  once `common/charmake.arc` had been read. That bypassed the game's own
+  text-window advance path (text reveal, dialog sound stop, window state
+  updates), and the crash outcome varied with the grace delay and audio-driven
+  scheduling.
+- Fix: drive the dialog with the game's real input path instead of writing
+  guest state.
+  - `PadInputFeature::set_dialog_auto_advance` emits stateless Circle pulses
+    (40 ms hold / 40 ms release, derived from guest time) through
+    `sceCtrlReadBufferPositive`.
+  - `CharacterCreationFeature::wait_pump` enables those pulses while the
+    `ra=0x089FB498` wait loop has a live wait flag and the 2.8 MB archive read
+    has landed, and turns them off once the wait flag clears (or on the next
+    pump call from outside the dialog loop).
+  - The guest text window therefore sees ordinary Circle press edges,
+    fast-forwards/completes the text, stops its sound and clears `+3168`
+    itself.
+- Companion kernel fix: `sceKernelCpuSuspendIntr` /
+  `sceKernelCpuResumeIntr` now model per-thread CPU interrupt masking
+  (`/kernel/tow2_scheduler.{hpp,cpp}`, `/kernel/tow2_kernel.cpp`). The
+  starvation/timeslice hook does not switch PSP threads while the running
+  thread has interrupts suspended, protecting the guest memory allocator's
+  `operator new`/free critical sections from re-entrant corruption.
+- Verified:
+  - 10 consecutive default windowed `Tow2Native` runs with
+    `PSPRECOMP_TOW2_PRESS_START=1` and 12M dispatch cap completed with exit 4
+    and no guest fault.
+  - final frame capture `out/scratch/a2end-1000.png` shows the character
+    creation preview with the correct (non-blue) skin/cloth colors.
+  - `out/framework/psprecomp_tests.exe`: all tests pass.

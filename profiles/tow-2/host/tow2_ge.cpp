@@ -11,17 +11,16 @@
 // opcode, low 24 bits its argument (constants kGeCommand* below).
 #include "tow2_ge.hpp"
 #include "tow2_window.hpp"
+#include "ge/tow2_ge_clut.hpp"
 #include "ge/tow2_ge_renderer.hpp"
 #include "tow2_env.hpp"
 
 #include "psprecomp/common.hpp"
 
 #include <array>
-#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <deque>
-#include <iomanip>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -44,6 +43,7 @@ constexpr std::uint32_t kGeCommandFinish = 0x0Fu;
 constexpr std::uint32_t kGeCommandBase = 0x10u;
 constexpr std::uint32_t kGeCommandOffsetAddress = 0x13u;
 constexpr std::uint32_t kGeCommandOrigin = 0x14u;
+constexpr std::uint32_t kGeCommandLoadClut = tow2::kGeCommandLoadClut;
 
 struct StackEntry {
     std::uint32_t pc{};
@@ -52,6 +52,7 @@ struct StackEntry {
 
 struct GeState {
     std::array<std::uint32_t, 256> commands{};
+    tow2::GeClutState clut{};
     tow2::GeTransformState transform{};
     std::uint32_t vertex_address{};
     std::uint32_t index_address{};
@@ -62,10 +63,26 @@ struct GeState {
 
 GeState g_ge;
 
+std::uint32_t normalize_ge_address(std::uint32_t address) noexcept {
+    return address & 0x0FFFFFFFu;
+}
+
+std::uint32_t normalize_stall_address(std::uint32_t address) noexcept {
+    return address != 0u ? (address & 0x0FFFFFFCu) : 0u;
+}
+
 struct PendingGeList {
     std::uint32_t id{};
     std::uint32_t list{};
     std::uint32_t stall{};
+    std::uint32_t pc{};
+    bool started{};
+};
+
+enum class GeListRunResult {
+    Stalled,
+    Completed,
+    Failed,
 };
 
 std::deque<PendingGeList> g_pending_ge_lists;
@@ -133,9 +150,12 @@ void trace_sublist(psprecomp::GuestMemory &memory, const char *kind,
     std::cerr << "\n";
 }
 
-bool run_list(psprecomp::Runtime &runtime, std::uint32_t list, std::uint32_t stall) {
-    if (tow2::env_present("PSPRECOMP_TOW2_GE_DISABLE")) return true;
+GeListRunResult run_list(psprecomp::Runtime &runtime, PendingGeList &pending) {
+    if (tow2::env_present("PSPRECOMP_TOW2_GE_DISABLE")) return GeListRunResult::Completed;
     auto &memory = runtime.memory();
+    std::uint32_t pc = pending.pc;
+    const std::uint32_t list = pending.list;
+    const std::uint32_t start = normalize_ge_address(list);
     if (tow2::env_present("PSPRECOMP_TOW2_GE_SUBLIST_TRACE")) {
         static bool saw_nonzero = false;
         if (!saw_nonzero && ge_word_nonzero(memory, 0x084A0000u)) {
@@ -150,21 +170,18 @@ bool run_list(psprecomp::Runtime &runtime, std::uint32_t list, std::uint32_t sta
             }
         }
     }
-    if (list == 0u || !memory.contains(list, 4u)) return false;
+    if (list == 0u || !memory.contains(list, 4u)) return GeListRunResult::Failed;
 
     // Empty command buffers are submitted during startup; they contain no END
     // command and would otherwise look like an infinite NOP stream.
     bool all_zero = true;
     for (std::uint32_t index = 0u; index < 64u && all_zero; ++index) {
-        if (!memory.contains(list + index * 4u, 4u) || memory.load32(list + index * 4u) != 0u)
+        const std::uint32_t at = list + index * 4u;
+        if (!memory.contains(at, 4u) || memory.load32(at) != 0u)
             all_zero = false;
     }
-    if (all_zero) return true;
+    if (all_zero) return GeListRunResult::Failed;
 
-    ++g_lists_executed;
-    std::uint32_t pc = list;
-    const std::uint32_t start = list;
-    bool logged_error = false;
     if (ge_stats()) {
         static bool dumped = false;
         if (!dumped && g_lists_executed >= 3u) {
@@ -184,12 +201,18 @@ bool run_list(psprecomp::Runtime &runtime, std::uint32_t list, std::uint32_t sta
         return text != nullptr ? static_cast<std::uint32_t>(
             std::strtoul(text, nullptr, 0)) : 100000u;
     }();
+    bool logged_error = false;
     for (std::uint32_t step = 0u; step < command_limit; ++step) {
+        if (pending.stall != 0u && pc == pending.stall) {
+            pending.pc = pc;
+            return GeListRunResult::Stalled;
+        }
         ++g_commands_executed;
         if (!memory.contains(pc, 4u)) {
+            pending.pc = pc;
             std::cerr << "[tow2-ge] list " << psprecomp::hex32(start)
                       << " pc " << psprecomp::hex32(pc) << " is outside guest memory\n";
-            return false;
+            return GeListRunResult::Failed;
         }
         const std::uint32_t op = memory.load32(pc);
         const std::uint32_t op_pc = pc;
@@ -214,7 +237,7 @@ bool run_list(psprecomp::Runtime &runtime, std::uint32_t list, std::uint32_t sta
             tow2::GeRenderStats stats{};
             std::string error;
             ++g_prim_count;
-            if (!tow2::render_ge_primitive(memory, g_ge.commands, g_ge.transform,
+            if (!tow2::render_ge_primitive(memory, g_ge.clut, g_ge.commands, g_ge.transform,
                                           g_ge.vertex_address, g_ge.index_address,
                                           data, stats, error, 1u)) {
                 if (!logged_error) {
@@ -300,7 +323,8 @@ bool run_list(psprecomp::Runtime &runtime, std::uint32_t list, std::uint32_t sta
         }
         case kGeCommandReturn:
             if (g_ge.stack.empty()) {
-                return true;
+                pending.pc = next_pc;
+                return GeListRunResult::Completed;
             } else {
                 const StackEntry entry = g_ge.stack.back();
                 g_ge.stack.pop_back();
@@ -314,11 +338,15 @@ bool run_list(psprecomp::Runtime &runtime, std::uint32_t list, std::uint32_t sta
         case kGeCommandOrigin:
             g_ge.offset_address = op_pc;
             break;
+        case kGeCommandLoadClut:
+            g_ge.clut.load_from_ge(memory, g_ge.commands);
+            break;
         case kGeCommandSignal:
             break;
         case kGeCommandEnd:
         case kGeCommandFinish:
-            return true;
+            pending.pc = next_pc;
+            return GeListRunResult::Completed;
         default:
             if (tow2::env_present("PSPRECOMP_TOW2_GE_OPCODE_DIAG") &&
                 op >= 0x20u && op <= 0x2Fu) {
@@ -334,7 +362,7 @@ bool run_list(psprecomp::Runtime &runtime, std::uint32_t list, std::uint32_t sta
         }
 
         pc = next_pc;
-        (void)stall;
+        pending.pc = pc;
     }
 
     std::cerr << "[tow2-ge] list " << psprecomp::hex32(start)
@@ -359,7 +387,26 @@ bool run_list(psprecomp::Runtime &runtime, std::uint32_t list, std::uint32_t sta
             }
         }
     }
-    return false;
+    return GeListRunResult::Failed;
+}
+
+void run_active_list(psprecomp::Runtime &runtime) {
+    while (!g_pending_ge_lists.empty()) {
+        PendingGeList &pending = g_pending_ge_lists.front();
+        if (!pending.started) {
+            pending.started = true;
+            pending.pc = normalize_ge_address(pending.list);
+            // A display list starts with a fresh address base; PPSSPP resets the
+            // per-list offsetAddr to zero at enqueue. It is not GE-wide state.
+            g_ge.offset_address = 0u;
+            ++g_lists_executed;
+            g_ge.stack.clear();
+        }
+        const GeListRunResult result = run_list(runtime, pending);
+        if (result == GeListRunResult::Stalled) return;
+        g_pending_ge_lists.pop_front();
+        if (result == GeListRunResult::Failed) return;
+    }
 }
 
 } // namespace
@@ -401,62 +448,31 @@ void trace_ge_list_meta(psprecomp::GuestMemory &memory, std::uint32_t list,
     std::cerr << "\n";
 }
 
-void execute_ge_list(psprecomp::Runtime &runtime, std::uint32_t list,
-                     std::uint32_t stall) {
-    const std::uint64_t prims_before = g_prim_count;
-    const std::uint64_t pixels_before = g_pixels_written;
-    const std::uint64_t triangles_before = g_triangles;
-    const std::uint64_t commands_before = g_commands_executed;
-    // Time split between the guest CPU and the software rasterizer.  On slow
-    // targets (the Switch build, or an emulator running it) this separates
-    // "the game logic is slow" from "the GE pixel loop is slow".
-    static const bool time_diag =
-        tow2::env_present("PSPRECOMP_TOW2_GE_TIME_DIAG");
-    static std::uint64_t timed_lists = 0u;
-    static double timed_ms = 0.0;
-    const auto started = std::chrono::steady_clock::now();
-    (void)run_list(runtime, list, stall);
-    if (time_diag) {
-        const double ms = std::chrono::duration<double, std::milli>(
-            std::chrono::steady_clock::now() - started).count();
-        timed_ms += ms;
-        if ((++timed_lists % 30u) == 0u) {
-            std::cerr << "[tow2-ge-time] lists=" << timed_lists
-                      << " avg_ms=" << (timed_ms / 30.0)
-                      << " last_ms=" << ms << "\n";
-            timed_ms = 0.0;
-        }
+void enqueue_list(psprecomp::Runtime &runtime, std::uint32_t list,
+                  std::uint32_t stall, bool head) {
+    trace_ge_list_meta(runtime.memory(), list, stall);
+    const std::uint32_t id = g_next_ge_list_id++;
+    if (g_post_osk_trace) {
+        std::cerr << "[tow2-ge-post] " << (head ? "enqueue-head" : "enqueue")
+                  << " id=" << id
+                  << " list=" << psprecomp::hex32(list)
+                  << " stall=" << psprecomp::hex32(stall)
+                  << " pending=" << g_pending_ge_lists.size() << "\n";
     }
-    if (ge_stats()) {
-        std::cerr << "[tow2-ge-stats] list=" << psprecomp::hex32(list)
-                  << " commands=" << (g_commands_executed - commands_before)
-                  << " prims=" << (g_prim_count - prims_before)
-                  << " triangles=" << (g_triangles - triangles_before)
-                  << " pixels=" << (g_pixels_written - pixels_before)
-                  << " total_prims=" << g_prim_count
-                  << " total_pixels=" << g_pixels_written
-                  << " lists=" << g_lists_executed
-                  << " unsupported=" << g_unsupported_primitives << "\n";
-    }
+    const PendingGeList pending{
+        id, list, normalize_stall_address(stall),
+        normalize_ge_address(list), false};
+    if (head) g_pending_ge_lists.push_front(pending);
+    else g_pending_ge_lists.push_back(pending);
+    run_active_list(runtime);
 }
 
 std::uint32_t ge_enqueue(psprecomp::Runtime &runtime, std::uint32_t list,
                          std::uint32_t stall, std::uint32_t callback) {
     (void)callback;
     if (list == 0u) return 0u;
-    trace_ge_list_meta(runtime.memory(), list, stall);
-    const std::uint32_t id = g_next_ge_list_id++;
-    if (g_post_osk_trace) {
-        std::cerr << "[tow2-ge-post] enqueue id=" << id
-                  << " list=" << psprecomp::hex32(list)
-                  << " stall=" << psprecomp::hex32(stall)
-                  << " pending=" << g_pending_ge_lists.size() << "\n";
-    }
-    if (stall != 0u) {
-        g_pending_ge_lists.push_back(PendingGeList{id, list, stall});
-        return id;
-    }
-    execute_ge_list(runtime, list, stall);
+    const std::uint32_t id = g_next_ge_list_id;
+    enqueue_list(runtime, list, stall, false);
     return id;
 }
 
@@ -464,29 +480,20 @@ std::uint32_t ge_enqueue_head(psprecomp::Runtime &runtime, std::uint32_t list,
                               std::uint32_t stall, std::uint32_t callback) {
     (void)callback;
     if (list == 0u) return 0u;
-    trace_ge_list_meta(runtime.memory(), list, stall);
-    const std::uint32_t id = g_next_ge_list_id++;
-    if (g_post_osk_trace) {
-        std::cerr << "[tow2-ge-post] enqueue-head id=" << id
-                  << " list=" << psprecomp::hex32(list)
-                  << " stall=" << psprecomp::hex32(stall)
-                  << " pending=" << g_pending_ge_lists.size() << "\n";
-    }
-    if (stall != 0u) {
-        g_pending_ge_lists.push_front(PendingGeList{id, list, stall});
-        return id;
-    }
-    execute_ge_list(runtime, list, stall);
+    const std::uint32_t id = g_next_ge_list_id;
+    enqueue_list(runtime, list, stall, true);
     return id;
 }
 
-void ge_update_stall(std::uint32_t id, std::uint32_t stall) {
+void ge_update_stall(psprecomp::Runtime &runtime, std::uint32_t id,
+                     std::uint32_t stall) {
     for (PendingGeList &pending : g_pending_ge_lists) {
         if (pending.id == id) {
-            pending.stall = stall;
+            pending.stall = normalize_stall_address(stall);
             break;
         }
     }
+    run_active_list(runtime);
 }
 
 void ge_sync(psprecomp::Runtime &runtime, std::uint32_t id) {
@@ -494,15 +501,7 @@ void ge_sync(psprecomp::Runtime &runtime, std::uint32_t id) {
         std::cerr << "[tow2-ge-post] sync id=" << id
                   << " pending=" << g_pending_ge_lists.size() << "\n";
     }
-    for (auto iterator = g_pending_ge_lists.begin();
-         iterator != g_pending_ge_lists.end();) {
-        if (id == 0u || iterator->id == id) {
-            execute_ge_list(runtime, iterator->list, iterator->stall);
-            iterator = g_pending_ge_lists.erase(iterator);
-        } else {
-            ++iterator;
-        }
-    }
+    run_active_list(runtime);
 }
 
 void ge_draw_sync(psprecomp::Runtime &runtime) {
@@ -510,11 +509,7 @@ void ge_draw_sync(psprecomp::Runtime &runtime) {
         std::cerr << "[tow2-ge-post] draw-sync pending="
                   << g_pending_ge_lists.size() << "\n";
     }
-    while (!g_pending_ge_lists.empty()) {
-        const PendingGeList pending = g_pending_ge_lists.front();
-        g_pending_ge_lists.pop_front();
-        execute_ge_list(runtime, pending.list, pending.stall);
-    }
+    run_active_list(runtime);
 }
 
 void ge_set_post_osk(bool active) {

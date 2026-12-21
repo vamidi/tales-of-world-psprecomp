@@ -1883,10 +1883,6 @@ std::uint32_t selected_texture_level(const std::array<std::uint32_t, 256> &comma
                                     : static_cast<int>(std::floor(lod + 0.5f));
     return static_cast<std::uint32_t>(std::clamp(selected, 0, static_cast<int>(max_level)));
 }
-std::uint32_t clut_address(const std::array<std::uint32_t, 256> &commands) noexcept {
-    return (data24(commands[0xB0u]) & 0x00FFFFF0u) | ((data24(commands[0xB1u]) << 8u) & 0x0F000000u);
-}
-
 std::uint32_t bytes_per_pixel(std::uint32_t format) noexcept { return format == 3u ? 4u : 2u; }
 
 std::uint32_t swizzled_offset(std::uint32_t byte_x, std::uint32_t y, std::uint32_t row_bytes) noexcept {
@@ -1910,21 +1906,6 @@ std::uint32_t wrap_coord(std::int32_t value, std::uint32_t dimension, bool clamp
     return static_cast<std::uint32_t>(result);
 }
 
-Color read_clut(const psprecomp::GuestMemory &memory, const std::array<std::uint32_t, 256> &commands,
-                std::uint32_t raw_index) {
-    const std::uint32_t format_data = data24(commands[0xC5u]);
-    const std::uint32_t palette_format = format_data & 3u;
-    const std::uint32_t shift = (format_data >> 2u) & 0x1Fu;
-    const std::uint32_t mask = (format_data >> 8u) & 0xFFu;
-    const std::uint32_t start = ((format_data >> 16u) & 0x1Fu) << 4u;
-    const std::uint32_t wrap_mask = palette_format == 3u ? 0xFFu : 0x1FFu;
-    const std::uint32_t index = (((raw_index >> shift) & mask) | (start & wrap_mask)) & wrap_mask;
-    const std::uint32_t address = clut_address(commands) + index * (palette_format == 3u ? 4u : 2u);
-    if (!memory.contains(address, palette_format == 3u ? 4u : 2u)) return {};
-    if (palette_format == 3u) return unpack32(memory.aot_load32(address));
-    return unpack16(memory.aot_load16(address), palette_format);
-}
-
 // Per-primitive texture state.
 //
 // A bilinear fetch calls the nearest sampler four times, and each call used to
@@ -1935,9 +1916,9 @@ Color read_clut(const psprecomp::GuestMemory &memory, const std::array<std::uint
 // over a raw pointer.
 struct TextureSetup {
     const std::uint8_t *pixels{};
+    // Points at the GE's internal CLUT snapshot, not at guest RAM.
     const std::uint8_t *clut_pixels{};
     std::uint32_t base{};
-    std::uint32_t clut_base{};
     std::uint32_t width{};
     std::uint32_t height{};
     std::uint32_t buffer_width{};
@@ -1955,7 +1936,10 @@ struct TextureSetup {
     std::uint32_t selected_level{};
 };
 
-TextureSetup make_texture_setup_for_level(const psprecomp::GuestMemory &memory, const std::array<std::uint32_t, 256> &commands, std::uint32_t requested_level) noexcept {
+TextureSetup make_texture_setup_for_level(const psprecomp::GuestMemory &memory,
+                                          const GeClutState &clut,
+                                          const std::array<std::uint32_t, 256> &commands,
+                                          std::uint32_t requested_level) noexcept {
     TextureSetup setup{}; setup.selected_level=std::min<std::uint32_t>(requested_level,7u);
     const std::uint32_t size = data24(commands[0xB8u + setup.selected_level]);
     setup.width = 1u << (size & 0xFu);
@@ -1977,19 +1961,22 @@ TextureSetup make_texture_setup_for_level(const psprecomp::GuestMemory &memory, 
     setup.clut_start = ((clut_data >> 16u) & 0x1Fu) << 4u;
     setup.clut_wrap_mask = setup.clut_format == 3u ? 0xFFu : 0x1FFu;
     setup.clut_entry_bytes = setup.clut_format == 3u ? 4u : 2u;
-    setup.clut_base = clut_address(commands);
 
     // Bound the texture by the largest offset the swizzled or linear layout can
     // produce for this size, so a single resolve covers every texel fetched.
     const std::uint32_t row_bytes = setup.buffer_width * 4u;
     const std::uint64_t span = static_cast<std::uint64_t>(setup.height + 8u) * (row_bytes + 128u);
     setup.pixels = memory.raw_pointer(setup.base, static_cast<std::size_t>(span));
-    setup.clut_pixels = memory.raw_pointer(setup.clut_base,
-                                           (setup.clut_wrap_mask + 1u) * setup.clut_entry_bytes);
+    setup.clut_pixels = clut.bytes();
     return setup;
 }
 
-TextureSetup make_texture_setup(const psprecomp::GuestMemory &memory, const std::array<std::uint32_t, 256> &commands) noexcept { return make_texture_setup_for_level(memory,commands,selected_texture_level(commands)); }
+TextureSetup make_texture_setup(const psprecomp::GuestMemory &memory,
+                                const GeClutState &clut,
+                                const std::array<std::uint32_t, 256> &commands) noexcept {
+    return make_texture_setup_for_level(memory, clut, commands,
+                                        selected_texture_level(commands));
+}
 
 std::uint64_t texture_source_signature(const psprecomp::GuestMemory &memory,
                                        const TextureSetup &texture) noexcept {
@@ -2066,29 +2053,24 @@ std::uint64_t texture_source_signature(const psprecomp::GuestMemory &memory,
     return hash == 0u ? 1u : hash;
 }
 
-Color read_clut_fast(const psprecomp::GuestMemory &memory,
-                     const TextureSetup &texture, std::uint32_t raw_index) {
+Color read_clut_fast(const TextureSetup &texture, std::uint32_t raw_index) noexcept {
     const std::uint32_t index =
         (((raw_index >> texture.clut_shift) & texture.clut_mask) |
          (texture.clut_start & texture.clut_wrap_mask)) & texture.clut_wrap_mask;
     const std::uint32_t offset = index * texture.clut_entry_bytes;
-    if (texture.clut_pixels != nullptr) {
-        const std::uint8_t *entry = texture.clut_pixels + offset;
-        if (texture.clut_format == 3u) {
-            return unpack32(static_cast<std::uint32_t>(entry[0]) |
-                            (static_cast<std::uint32_t>(entry[1]) << 8u) |
-                            (static_cast<std::uint32_t>(entry[2]) << 16u) |
-                            (static_cast<std::uint32_t>(entry[3]) << 24u));
-        }
-        return unpack16(static_cast<std::uint16_t>(
-                            static_cast<std::uint16_t>(entry[0]) |
-                            (static_cast<std::uint16_t>(entry[1]) << 8u)),
-                        texture.clut_format);
+    const std::uint8_t *entry = texture.clut_pixels != nullptr
+        ? texture.clut_pixels + offset : nullptr;
+    if (entry == nullptr) return {};
+    if (texture.clut_format == 3u) {
+        return unpack32(static_cast<std::uint32_t>(entry[0]) |
+                        (static_cast<std::uint32_t>(entry[1]) << 8u) |
+                        (static_cast<std::uint32_t>(entry[2]) << 16u) |
+                        (static_cast<std::uint32_t>(entry[3]) << 24u));
     }
-    const std::uint32_t address = texture.clut_base + offset;
-    if (!memory.contains(address, texture.clut_entry_bytes)) return {};
-    if (texture.clut_format == 3u) return unpack32(memory.aot_load32(address));
-    return unpack16(memory.aot_load16(address), texture.clut_format);
+    return unpack16(static_cast<std::uint16_t>(
+                        static_cast<std::uint16_t>(entry[0]) |
+                        (static_cast<std::uint16_t>(entry[1]) << 8u)),
+                    texture.clut_format);
 }
 
 
@@ -2257,28 +2239,28 @@ Color sample_texture_wrapped(const psprecomp::GuestMemory &memory,
         std::uint8_t packed{};
         if (!fetch8(offset, packed)) return {};
         raw_index = (x & 1u) != 0u ? packed >> 4u : packed & 0xFu;
-        return read_clut_fast(memory, texture, raw_index);
+        return read_clut_fast(texture, raw_index);
     }
     case 5u: {
         const std::uint32_t byte_x = x;
         offset = swizzled ? swizzled_offset(byte_x, y, buffer_width) : (y * buffer_width + byte_x);
         std::uint8_t packed{};
         if (!fetch8(offset, packed)) return {};
-        return read_clut_fast(memory, texture, packed);
+        return read_clut_fast(texture, packed);
     }
     case 6u: {
         const std::uint32_t byte_x = x * 2u;
         offset = swizzled ? swizzled_offset(byte_x, y, buffer_width * 2u) : (y * buffer_width * 2u + byte_x);
         std::uint16_t packed{};
         if (!fetch16(offset, packed)) return {};
-        return read_clut_fast(memory, texture, packed);
+        return read_clut_fast(texture, packed);
     }
     case 7u: {
         const std::uint32_t byte_x = x * 4u;
         offset = swizzled ? swizzled_offset(byte_x, y, buffer_width * 4u) : (y * buffer_width * 4u + byte_x);
         std::uint32_t packed{};
         if (!fetch32(offset, packed)) return {};
-        return read_clut_fast(memory, texture, packed);
+        return read_clut_fast(texture, packed);
     }
     case 8u: case 9u: case 10u:
         return sample_dxt_texel(memory, texture, x, y);
@@ -2358,10 +2340,10 @@ Color sample_texture(const psprecomp::GuestMemory &memory,
         const std::uint8_t p10 = o10 == o00 ? p00 : texture.pixels[o10];
         const std::uint8_t p01 = texture.pixels[o01];
         const std::uint8_t p11 = o11 == o01 ? p01 : texture.pixels[o11];
-        const Color c00 = read_clut_fast(memory, texture, index_from(p00, x0));
-        const Color c10 = read_clut_fast(memory, texture, index_from(p10, x1));
-        const Color c01 = read_clut_fast(memory, texture, index_from(p01, x0));
-        const Color c11 = read_clut_fast(memory, texture, index_from(p11, x1));
+        const Color c00 = read_clut_fast(texture, index_from(p00, x0));
+        const Color c10 = read_clut_fast(texture, index_from(p10, x1));
+        const Color c01 = read_clut_fast(texture, index_from(p01, x0));
+        const Color c11 = read_clut_fast(texture, index_from(p11, x1));
         return lerp_color(lerp_color(c00, c10, fx), lerp_color(c01, c11, fx), fy);
     }
 
@@ -2391,7 +2373,7 @@ bool decode_texture_rgba_into(const psprecomp::GuestMemory &memory,
     const bool fast_t4 = texture.format == 4u && texture.pixels != nullptr;
     if (fast_t4) {
         for (std::uint32_t i = 0; i < t4_palette.size(); ++i) {
-            t4_palette[i] = read_clut_fast(memory, texture, i);
+            t4_palette[i] = read_clut_fast(texture, i);
             const Color c = t4_palette[i];
             std::uint32_t packed = static_cast<std::uint32_t>(c.r) |
                 (static_cast<std::uint32_t>(c.g) << 8u) |
@@ -2546,9 +2528,10 @@ struct FragmentSetup {
 // primitive can touch.  Both stay null when the range is not contiguous in host
 // memory, and every pixel then takes the original checked path.
 void bind_fragment_buffers(FragmentSetup &setup, psprecomp::GuestMemory &memory,
+                           const GeClutState &clut,
                            const std::array<std::uint32_t, 256> &commands) noexcept {
     if (!setup.valid || setup.scissor_y1 < 0) return;
-    if (setup.texture_enabled) setup.texture = make_texture_setup(memory, commands);
+    if (setup.texture_enabled) setup.texture = make_texture_setup(memory, clut, commands);
     const std::size_t rows = static_cast<std::size_t>(setup.scissor_y1) + 1u;
     const std::size_t color_bytes = rows * setup.framebuffer_stride * setup.framebuffer_bpp;
     setup.color_pixels = memory.raw_pointer(setup.framebuffer_base, color_bytes);
@@ -3938,6 +3921,7 @@ bool test_ge_bounding_box(const psprecomp::GuestMemory &memory,
 }
 
 bool render_ge_primitive(psprecomp::GuestMemory &memory,
+                         const GeClutState &clut,
                          const std::array<std::uint32_t, 256> &commands,
                          const GeTransformState &transform,
                          std::uint32_t vertex_address,
@@ -3997,7 +3981,7 @@ bool render_ge_primitive(psprecomp::GuestMemory &memory,
             gpu_draw.texture_use_alpha = (gpu_texfunc & 0x100u) != 0u;
             gpu_draw.texture_double_color = (gpu_texfunc & 0x10000u) != 0u;
             gpu_draw.texture_env = data24(commands[0xCAu]) & 0x00FFFFFFu;
-            gpu_draw.clut_address = clut_address(commands);
+            gpu_draw.clut_address = ge_clut_address(commands);
             const std::uint32_t clut_data = data24(commands[0xC5u]);
             gpu_draw.clut_format = clut_data & 3u;
             gpu_draw.clut_shift = (clut_data >> 2u) & 0x1Fu;
@@ -4067,41 +4051,12 @@ bool render_ge_primitive(psprecomp::GuestMemory &memory,
         gpu_draw.primitive = primitive;
         gpu_draw.vertex_count = count;
 
-        // CLUT bytes can be rewritten by guest code between lists without a GE
-        // register change, so preserve conservative per-draw palette validation.
+        // The active palette is the GE's LOADCLUT snapshot. Its revision changes
+        // whenever a LOADCLUT installs different bytes, so cache keys never
+        // depend on guest memory that the game may reuse after loading.
         gpu_draw.clut_checksum = 0u;
-        if (gpu_draw.texture_format >= 4u && gpu_draw.texture_format <= 7u &&
-            gpu_draw.clut_address != 0u) {
-            // Only the window this draw can index: index = ((raw >> shift) &
-            // mask) + start. Hashing all 256 entries folded in palette slots the
-            // texture never reads, so an unrelated recolour elsewhere in the CLUT
-            // minted a new cache key -- 35491 shared images and 850 MB decoded in
-            // one session, against 587 and 75 MB.
-            const std::uint32_t entry_bytes = gpu_draw.clut_format == 3u ? 4u : 2u;
-            const std::uint32_t first = std::min(gpu_draw.clut_start, 255u);
-            const std::uint32_t last = std::min(first + gpu_draw.clut_mask, 255u);
-            const std::uint32_t offset_bytes = first * entry_bytes;
-            const std::uint32_t clut_bytes = (last - first + 1u) * entry_bytes;
-            if (const std::uint8_t *clut = memory.raw_pointer(
-                    gpu_draw.clut_address + offset_bytes, clut_bytes)) {
-                std::uint32_t checksum = 2166136261u;
-                std::uint32_t offset = 0u;
-                for (; offset + 4u <= clut_bytes; offset += 4u) {
-                    const std::uint32_t word = static_cast<std::uint32_t>(clut[offset]) |
-                        (static_cast<std::uint32_t>(clut[offset + 1u]) << 8u) |
-                        (static_cast<std::uint32_t>(clut[offset + 2u]) << 16u) |
-                        (static_cast<std::uint32_t>(clut[offset + 3u]) << 24u);
-                    checksum ^= word;
-                    checksum *= 16777619u;
-                }
-                if (offset < clut_bytes) {
-                    std::uint32_t tail = clut[offset];
-                    if (offset + 1u < clut_bytes) tail |= static_cast<std::uint32_t>(clut[offset + 1u]) << 8u;
-                    checksum ^= tail;
-                    checksum *= 16777619u;
-                }
-                gpu_draw.clut_checksum = checksum;
-            }
+        if (gpu_draw.texture_format >= 4u && gpu_draw.texture_format <= 7u) {
+            gpu_draw.clut_checksum = clut.revision();
         }
         // All texture identity fields, including the mutable CLUT checksum, are
         // final now. Hash them once; the backend will reuse these derived keys
@@ -4116,7 +4071,8 @@ bool render_ge_primitive(psprecomp::GuestMemory &memory,
             std::uint64_t signature = 0xCBF29CE484222325ull;
             bool any_signature = false;
             for (std::uint32_t level = 0u; level < signature_levels; ++level) {
-                const TextureSetup source = make_texture_setup_for_level(memory, commands, level);
+                const TextureSetup source = make_texture_setup_for_level(
+                    memory, clut, commands, level);
                 const std::uint64_t part = texture_source_signature(memory, source);
                 if (part == 0u) continue;
                 any_signature = true;
@@ -4218,7 +4174,8 @@ bool render_ge_primitive(psprecomp::GuestMemory &memory,
         std::size_t total_bytes = 0u;
         bool all = true;
         for (std::uint32_t level = 0u; level < level_count; ++level) {
-            mip_setups[level] = make_texture_setup_for_level(memory, commands, level);
+            mip_setups[level] = make_texture_setup_for_level(
+                memory, clut, commands, level);
             const std::uint64_t bytes = static_cast<std::uint64_t>(mip_setups[level].width) *
                                         mip_setups[level].height * 4ull;
             if (bytes > std::numeric_limits<std::size_t>::max() - total_bytes) {
@@ -4724,7 +4681,7 @@ bool render_ge_primitive(psprecomp::GuestMemory &memory,
     FragmentSetup setup = make_fragment_setup_cached(commands);
     {
         PhaseTimer bind_timer(g_ge_draw_setup_ns);
-        bind_fragment_buffers(setup, memory, commands);
+        bind_fragment_buffers(setup, memory, clut, commands);
     }
 
     // Reused across draw calls.  A heavy VCS vblank issues about 1200 of them,

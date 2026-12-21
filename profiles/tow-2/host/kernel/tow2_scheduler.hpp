@@ -53,6 +53,7 @@ public:
         std::uint32_t stack_bottom{};    // lowest stack address
         std::uint32_t kernel_context{};  // per-thread kernel context (stack_top-0x100)
         ThreadState state{ThreadState::Created};
+        bool interrupts_suspended{};     // sceKernelCpuSuspendIntr critical section
         std::uint32_t exit_status{};     // value passed to ExitThread/DeleteThread
         psprecomp::AllegrexContext context{};
         std::uint64_t delay_until_us{};  // wake-up time for Delayed threads
@@ -124,6 +125,15 @@ public:
     // Timeslice preemption hook: put the running thread back on the ready
     // queue and switch to the next runnable one.
     void preempt_current(psprecomp::Runtime &runtime, psprecomp::AllegrexContext &ctx);
+
+    // CPU interrupt masking behind sceKernelCpuSuspendIntr / ResumeIntr.
+    // Suspend returns the previous state token (0 = interrupts enabled,
+    // 1 = already suspended) and masks interrupts on the running thread;
+    // resume restores the saved token. The timeslice hook must not switch
+    // threads while the running thread has interrupts masked.
+    std::uint32_t suspend_interrupts();
+    void resume_interrupts(std::uint32_t state);
+    bool interrupts_suspended() const;
 
     // ThreadManForUser HLE operations (thin wrappers around ctx.gpr[]).
     void hle_create_thread(psprecomp::Runtime &runtime, psprecomp::AllegrexContext &ctx);

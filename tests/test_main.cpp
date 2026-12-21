@@ -339,6 +339,7 @@ static std::vector<std::uint8_t> make_vh2f_test_elf() {
         0xD2830182u, // vi2f.p C002, C001, 3
         0xD2202020u, // vf2iz.s S032, S032, 0
         0xD03B0280u, // vs2i.p C000, C002
+        0xD03C8180u, // vi2uc.q S000, C010
         0xD047A408u, // vavg.t S008, C440
         0xD03200C0u, // vf2h.p S064, C000
         0x03E00008u, // jr ra
@@ -534,7 +535,7 @@ static void test_codegen_vh2f_lowering() {
 
     const auto bytes = make_vh2f_test_elf();
     { std::ofstream out(elf_path, std::ios::binary); out.write(reinterpret_cast<const char *>(bytes.data()), static_cast<std::streamsize>(bytes.size())); }
-    { std::ofstream out(csv_path); out << "name,address,size\nvh2f_test,0x08804000,0x00000020\n"; }
+    { std::ofstream out(csv_path); out << "name,address,size\nvh2f_test,0x08804000,0x00000024\n"; }
 
     const std::filesystem::path codegen_path = PSPRECOMP_CODEGEN_PATH;
     const std::string command = shell_quote(codegen_path) + " " + shell_quote(elf_path) + " " + shell_quote(csv_path) + " " + shell_quote(cpp_path);
@@ -565,6 +566,8 @@ static void test_codegen_vh2f_lowering() {
             "VF2IZ codegen retained an unsupported fallback");
     require(text.find("ctx.execute_vfpu_vx2i(0u, 2u, 2u, 3u)") != std::string::npos,
             "VS2I.P was not lowered to the dedicated AOT helper");
+    require(text.find("ctx.execute_vfpu_vi2x(0u, 1u, 4u, 0u)") != std::string::npos,
+            "VI2UC.Q was not lowered to the dedicated AOT pack helper");
     require(text.find("ctx.execute_vfpu_horizontal(8u, 36u, 3u, true)") != std::string::npos,
             "VAVG.T was not lowered to the dedicated AOT helper");
     require(text.find("ctx.execute_vfpu_vf2h(64u, 0u, 2u)") != std::string::npos,
@@ -951,6 +954,13 @@ int main() {
         const auto vf2iz = psprecomp::decode_allegrex(0xD2202020u);
         require(vf2iz.kind == psprecomp::OpcodeKind::Vf2i && vf2iz.mnemonic == "vf2iz",
                 "VF2IZ.S classification failed");
+        const auto vi2uc = psprecomp::decode_allegrex(0xD03C8180u);
+        require(vi2uc.kind == psprecomp::OpcodeKind::Vi2x && vi2uc.mnemonic == "vi2uc",
+                "VI2UC.Q classification failed");
+        require(psprecomp::decode_allegrex(0xD03D8180u).mnemonic == "vi2c" &&
+                    psprecomp::decode_allegrex(0xD03E8180u).mnemonic == "vi2us" &&
+                    psprecomp::decode_allegrex(0xD03F8180u).mnemonic == "vi2s",
+                "VI2X pack-family classification failed");
         require(psprecomp::decode_allegrex(0xD2002020u).mnemonic == "vf2in" &&
                 psprecomp::decode_allegrex(0xD2402020u).mnemonic == "vf2iu" &&
                 psprecomp::decode_allegrex(0xD2602020u).mnemonic == "vf2id",
@@ -1054,6 +1064,52 @@ int main() {
         require(std::fabs(vrot_result[0] - 0.70710677f) < 0.000001f &&
                     std::fabs(vrot_result[1] - 0.70710677f) < 0.000001f,
                 "VROT.P cosine/sine lanes failed");
+
+        psprecomp::AllegrexContext vi2x_context{};
+        vi2x_context.eat_vfpu_prefixes();
+        {
+            const std::uint32_t packed_source_bits[4]{
+                0x7F800000u, 0x00800000u, 0x80000000u, 0x3FC00000u,
+            };
+            float packed_source[4]{};
+            for (std::size_t i = 0; i < 4u; ++i)
+                packed_source[i] = std::bit_cast<float>(packed_source_bits[i]);
+            vi2x_context.write_vfpu_vector(packed_source, 0u, 4u);
+            vi2x_context.execute_vfpu_vi2x(0x1Cu, 0u, 4u, 0u);
+            require(vi2x_context.vfpu_scalar_bits(0x1Cu) == 0x7F0001FFu,
+                    "VI2UC.Q byte packing or negative clamping failed");
+            vi2x_context.execute_vfpu_vi2x(0x1Cu, 0u, 4u, 1u);
+            require(vi2x_context.vfpu_scalar_bits(0x1Cu) == 0x3F80007Fu,
+                    "VI2C.Q byte packing failed");
+
+            const std::uint32_t us_source_bits[4]{
+                0x00008000u, 0x00010000u, 0x80000000u, 0x7FFF8000u,
+            };
+            float us_source[4]{};
+            for (std::size_t i = 0; i < 4u; ++i)
+                us_source[i] = std::bit_cast<float>(us_source_bits[i]);
+            vi2x_context.write_vfpu_vector(us_source, 0u, 4u);
+            vi2x_context.execute_vfpu_vi2x(0x1Cu, 0u, 4u, 2u);
+            float us_result[2]{};
+            vi2x_context.read_vfpu_vector(us_result, 0x1Cu, 2u);
+            require(std::bit_cast<std::uint32_t>(us_result[0]) == 0x00020001u &&
+                        std::bit_cast<std::uint32_t>(us_result[1]) == 0xFFFF0000u,
+                    "VI2US.Q packing or negative clamping failed");
+
+            const std::uint32_t s_source_bits[4]{
+                0x12345678u, 0x9ABCDEF0u, 0xFFFFFFFFu, 0x00010000u,
+            };
+            float s_source[4]{};
+            for (std::size_t i = 0; i < 4u; ++i)
+                s_source[i] = std::bit_cast<float>(s_source_bits[i]);
+            vi2x_context.write_vfpu_vector(s_source, 0u, 4u);
+            vi2x_context.execute_vfpu_vi2x(0x1Cu, 0u, 4u, 3u);
+            float s_result[2]{};
+            vi2x_context.read_vfpu_vector(s_result, 0x1Cu, 2u);
+            require(std::bit_cast<std::uint32_t>(s_result[0]) == 0x9ABC1234u &&
+                        std::bit_cast<std::uint32_t>(s_result[1]) == 0x0001FFFFu,
+                    "VI2S.Q packing failed");
+        }
 
         psprecomp::AllegrexContext vdot_context{};
         vdot_context.eat_vfpu_prefixes();

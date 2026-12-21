@@ -616,6 +616,56 @@ struct alignas(16) AllegrexContext {
         write_vfpu_vector_with_destination_prefix(result, destination_register, destination_length);
     }
 
+    void execute_vfpu_vi2x(std::uint32_t destination_register,
+                           std::uint32_t source_register,
+                           std::uint32_t source_length,
+                           std::uint32_t operation) noexcept {
+        if (source_length == 0u || source_length > 4u || operation > 3u) return;
+
+        float source[4]{};
+        read_vfpu_vector(source, source_register, source_length);
+        // The pack family swizzles a full quad view; missing lanes are zero.
+        apply_vfpu_source_prefix(source, 4u, 0u);
+
+        std::uint32_t result_bits[2]{};
+        std::uint32_t destination_length = 1u;
+        if (operation == 0u) { // VI2UC: unsigned bytes, clamping negative lanes to zero.
+            for (std::uint32_t lane = 0u; lane < 4u; ++lane) {
+                const std::int32_t value = static_cast<std::int32_t>(std::bit_cast<std::uint32_t>(source[lane]));
+                const std::uint32_t clamped = value < 0
+                    ? 0u : (static_cast<std::uint32_t>(value) >> 23u) & 0xFFu;
+                result_bits[0] |= clamped << (lane * 8u);
+            }
+        } else if (operation == 1u) { // VI2C: signed bytes from the top 8 bits.
+            for (std::uint32_t lane = 0u; lane < 4u; ++lane) {
+                const std::uint32_t value = std::bit_cast<std::uint32_t>(source[lane]);
+                result_bits[0] |= (value >> 24u) << (lane * 8u);
+            }
+        } else if (operation == 2u) { // VI2US: two unsigned shorts per word.
+            destination_length = source_length <= 2u ? 1u : 2u;
+            for (std::uint32_t lane = 0u; lane < destination_length; ++lane) {
+                const std::int32_t low = static_cast<std::int32_t>(std::bit_cast<std::uint32_t>(source[lane * 2u]));
+                const std::int32_t high = static_cast<std::int32_t>(std::bit_cast<std::uint32_t>(source[lane * 2u + 1u]));
+                const std::uint32_t low_value = low < 0 ? 0u : static_cast<std::uint32_t>(low) >> 15u;
+                const std::uint32_t high_value = high < 0 ? 0u : static_cast<std::uint32_t>(high) >> 15u;
+                result_bits[lane] = low_value | (high_value << 16u);
+            }
+        } else { // VI2S: two signed shorts per word.
+            destination_length = source_length <= 2u ? 1u : 2u;
+            for (std::uint32_t lane = 0u; lane < destination_length; ++lane) {
+                const std::uint32_t low = std::bit_cast<std::uint32_t>(source[lane * 2u]);
+                const std::uint32_t high = std::bit_cast<std::uint32_t>(source[lane * 2u + 1u]);
+                result_bits[lane] = (low >> 16u) | ((high >> 16u) << 16u);
+            }
+        }
+
+        float result[2]{
+            std::bit_cast<float>(result_bits[0]),
+            std::bit_cast<float>(result_bits[1]),
+        };
+        write_vfpu_vector_with_destination_prefix(result, destination_register, destination_length);
+    }
+
     template <std::uint32_t DestinationScalarRegister, std::uint32_t SourceRegister,
               std::uint32_t TargetRegister, std::uint32_t Length>
     PSPRECOMP_CONTEXT_FORCEINLINE void execute_vfpu_vdot_ct() noexcept {

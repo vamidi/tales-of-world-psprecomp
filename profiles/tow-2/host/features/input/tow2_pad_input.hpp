@@ -9,10 +9,13 @@
 // the World 2.
 //
 // The game reads input through sceCtrlReadBufferPositive. PadInputFeature
-// builds the returned SceCtrlData from three sources, OR-ed together:
+// builds the returned SceCtrlData from four sources, OR-ed together:
 //   1. the live keyboard/gamepad buttons owned by the window presenter,
 //   2. an optional deterministic pad script (PSPRECOMP_TOW2_PAD_SCRIPT),
-//   3. the periodic Start+Cross auto-press helper (PSPRECOMP_TOW2_PRESS_START).
+//   3. the periodic Start+Cross auto-press helper (PSPRECOMP_TOW2_PRESS_START),
+//   4. dialog auto-advance Circle pulses requested by other features
+//      (set_dialog_auto_advance), used to drive the game's own text-window
+//      advance path without writing guest state directly.
 // The analog stick has its own optional script (PSPRECOMP_TOW2_PAD_ANALOG).
 //
 // The class owns the parsed script tables; the HLE scheduler supplies guest
@@ -40,6 +43,11 @@ public:
     // bits 24-31 = unused right Y = 0x80. 0x80 is neutral on both axes; Y
     // grows downward (0x00 is up, 0xFF is down).
     std::uint32_t injected_analog(std::uint64_t now_us);
+
+    // Periodic dialog auto-advance: while enabled, injected_pad_mask emits
+    // short Circle pulses separated by gaps so the guest's own text-window
+    // advance path runs (reveal fast-forward, sound stop and dialog close).
+    void set_dialog_auto_advance(bool enabled);
 
     // Installs the diagnostic override at 0x08A61D94 (the shared menu
     // button-state getter) when PSPRECOMP_TOW2_INPUT_GET_DIAG is set.
@@ -83,6 +91,7 @@ private:
     bool analog_script_loaded_ = false;   // analog_events_ parsed already
     std::vector<AnalogEvent> analog_events_; // parsed PAD_ANALOG events
     std::uint32_t last_input_mask_{0xFFFFFFFFu}; // last logged button mask
+    bool dialog_auto_advance_{false};            // Circle pulses while a dialog waits
     static PadInputFeature *s_active_;    // instance serving override calls
 };
 

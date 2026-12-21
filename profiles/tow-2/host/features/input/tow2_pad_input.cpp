@@ -194,7 +194,22 @@ std::uint32_t PadInputFeature::injected_pad_mask(std::uint64_t now_us) {
     if (tow2::env_present("PSPRECOMP_TOW2_PRESS_START")) {
         if ((now_us % 2000000u) < 250000u) buttons |= 0x4008u;
     }
+
+    if (dialog_auto_advance_) {
+        // Stateless 40 ms on / 40 ms off pulse derived from guest time. The
+        // guest polls the pad about once per frame, so every dialog sees fresh
+        // Circle press edges while the button is held and released across
+        // consecutive frames, regardless of when the gate is toggled.
+        constexpr std::uint64_t kPeriodUs = 80000u;
+        constexpr std::uint64_t kHoldUs = 40000u;
+        constexpr std::uint32_t kCircleMask = 0x2000u;
+        if ((now_us % kPeriodUs) < kHoldUs) buttons |= kCircleMask;
+    }
     return buttons;
+}
+
+void PadInputFeature::set_dialog_auto_advance(bool enabled) {
+    dialog_auto_advance_ = enabled;
 }
 
 std::uint32_t PadInputFeature::injected_analog(std::uint64_t now_us) {

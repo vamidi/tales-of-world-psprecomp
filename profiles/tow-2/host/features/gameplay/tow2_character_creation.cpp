@@ -1,10 +1,11 @@
 // Character-creation (charmake) feature implementation for ToW2.
 //
 // The overrides below replace chained-direct guest routines after running the
-// original generated implementation, adding only the host-side completion
+// original generated implementation, adding only the host-side dialog-advance
 // model and optional traces described in tow2_character_creation.hpp.
 #include "tow2_character_creation.hpp"
 
+#include "../input/tow2_pad_input.hpp"
 #include "tow2_env.hpp"
 
 #include "generated_units.hpp"
@@ -17,8 +18,9 @@ namespace tow2::features::character_creation {
 
 CharacterCreationFeature *CharacterCreationFeature::s_active_ = nullptr;
 
-CharacterCreationFeature::CharacterCreationFeature(Scheduler &scheduler)
-    : scheduler_(scheduler) {}
+CharacterCreationFeature::CharacterCreationFeature(
+    Scheduler &scheduler, pad_input::PadInputFeature &pad_input)
+    : scheduler_(scheduler), pad_input_(pad_input) {}
 
 void CharacterCreationFeature::note_archive_read(std::size_t bytes) {
     if (bytes >= 2000000u) archive_loaded_ = true;
@@ -59,8 +61,8 @@ void CharacterCreationFeature::character_alloc_entry(psprecomp::Runtime &runtime
 
 // Trace and model the charmake setup wait pump (0x08A703D8 = generated unit
 // 0310 entry 42). The routine is called repeatedly from the wait loop at
-// 0x089FB488 while the guest blocks; after running it we apply the completion
-// model when the archive read has landed.
+// 0x089FB488 while the guest blocks in the intro text window; after running it
+// we drive that window's own advance path with synthetic Circle presses.
 void CharacterCreationFeature::wait_pump(psprecomp::Runtime &runtime,
                                          psprecomp::AllegrexContext &ctx) {
     const std::uint32_t ra = ctx.gpr[31];
@@ -73,31 +75,44 @@ void CharacterCreationFeature::wait_pump(psprecomp::Runtime &runtime,
                   << " uid=" << scheduler_.current_uid()
                   << " t_us=" << scheduler_.now_us() << "\n";
     }
+
+    // The charmake setup runs its intro text dialog wait loop at
+    // 0x089FB488: before every dispatcher pump it polls [s0+3168] as a byte
+    // flag. While that flag is set the wait pump call returns to
+    // 0x089FB498. Once the archive read has landed, let the game's own text
+    // window advance path dismiss each dialog: it reveals/fast-forwards the
+    // text, stops the dialog sound and clears [s0+3168] when it sees a Circle
+    // press edge. The guest input manager receives those presses from the
+    // pad feature, so no guest state is written behind the game's back.
+    const bool auto_advance_enabled =
+        !tow2::env_present("PSPRECOMP_TOW2_CHARMAKE_WAIT") ||
+        tow2::env_present("PSPRECOMP_TOW2_CHARMAKE_COMPLETE");
+    const auto dialog_flag = [&](std::uint32_t object) {
+        if (object == 0u || !runtime.memory().contains(object + 3168u, 1u))
+            return false;
+        return runtime.memory().load8(object + 3168u) != 0u;
+    };
+    const auto sync_dialogs = [&](bool allow_detect) {
+        if (!auto_advance_enabled || !archive_loaded_) {
+            pad_input_.set_dialog_auto_advance(false);
+            dialog_object_ = 0u;
+            return;
+        }
+        if (allow_detect && dialog_flag(ctx.gpr[16])) {
+            dialog_object_ = ctx.gpr[16];
+            pad_input_.set_dialog_auto_advance(true);
+        }
+        if (dialog_object_ != 0u && !dialog_flag(dialog_object_)) {
+            pad_input_.set_dialog_auto_advance(false);
+            dialog_object_ = 0u;
+        }
+    };
+    sync_dialogs(ra == 0x089FB498u);
+
     auto view = runtime.memory().aot_fast_view();
     recomp_unit_0310_entry(runtime, ctx, 42u, view);
 
-    // Modeled charmake completion: the wait loop at 0x089FB488 pumps with
-    // s0 = the wait object and polls [s0+3168] (the loading flag word). Once
-    // the 2.8 MB archive read has landed, clear the loading bit so setup can
-    // continue. PSPRECOMP_TOW2_CHARMAKE_WAIT=1 disables this unless
-    // CHARMAKE_COMPLETE=1.
-    const bool completion_enabled =
-        !tow2::env_present("PSPRECOMP_TOW2_CHARMAKE_WAIT") ||
-        tow2::env_present("PSPRECOMP_TOW2_CHARMAKE_COMPLETE");
-    if (completion_enabled && ra == 0x089FB498u && archive_loaded_) {
-        const std::uint32_t object = ctx.gpr[16];
-        if (object != 0u && runtime.memory().contains(object + 3168u, 4u)) {
-            const std::uint32_t word = runtime.memory().load32(object + 3168u);
-            if ((word & 1u) != 0u) {
-                runtime.memory().store32(object + 3168u, word & ~1u);
-                std::cerr << "[tow2-charmake] cleared loading flag obj="
-                          << psprecomp::hex32(object)
-                          << " word=" << psprecomp::hex32(word)
-                          << " -> " << psprecomp::hex32(word & ~1u)
-                          << " t_us=" << scheduler_.now_us() << "\n";
-            }
-        }
-    }
+    sync_dialogs(false);
 
     // Diagnostic: watch the menu's cached button word at 0x08D4F6DC and dump
     // the menu object state when it changes (PSPRECOMP_TOW2_MENU_DIAG=1).
