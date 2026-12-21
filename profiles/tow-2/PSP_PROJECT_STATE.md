@@ -157,9 +157,9 @@ Last verified result:
 
 ## Remaining host decoupling completed (2026-12-21)
 
-- Added `host/features/tow2_skit.{hpp,cpp}` (`SkitFeature`): skit advance
+- Added `host/features/gameplay/tow2_skit.{hpp,cpp}` (`SkitFeature`): skit advance
   pacing model and SKIT_DIAG diagnostics moved out of the display handler.
-- Added `host/features/tow2_diagnostics.{hpp,cpp}` (`DiagnosticsFeature`):
+- Added `host/features/diagnostics/tow2_diagnostics.{hpp,cpp}` (`DiagnosticsFeature`):
   dispatch/chained tracing hooks (moved out of `FieldFeature`), per-frame
   memory probes (MEM_DIFF, INPUT_STATE, WATCH32, SCAN_WORD_AT, DUMP_AT),
   generated-function diagnostic overrides, startup scans and `report_threads`.
@@ -168,10 +168,10 @@ Last verified result:
   SysMemUserForUser/Kernel_Library/ThreadManForUser HLE, starvation/vblank
   preemption and thread-deletion callbacks. `tow2_hle.cpp` now owns one
   `KernelCore` instead of three globals.
-- Added `host/features/tow2_audio.{hpp,cpp}` (`AudioFeature`): owns sceAudio
+- Added `host/features/audio/tow2_audio.{hpp,cpp}` (`AudioFeature`): owns sceAudio
   channels, the sceSasCore VAG/ADSR mixer, sceAtrac3plus streams and the
   music-task retirement model.
-- Added `host/features/tow2_io.{hpp,cpp}` (`IoFeature`): owns IoFileMgr,
+- Added `host/features/io/tow2_io.{hpp,cpp}` (`IoFeature`): owns IoFileMgr,
   ModuleMgr/libfile, sceUmdUser, raw UMD sector I/O, path translation and
   EZBIND archive indexing.
 - Added `host/tow2_libfont.{hpp,cpp}` (`LibFontFeature`): moved the sceLibFont
@@ -184,6 +184,10 @@ Last verified result:
   `tow2_ge_renderer.cpp` for a follow-up unit split.
 - Verified after each extraction: `Tow2Native` builds and 100k/300k-dispatch
   smoke runs reach the expected dispatch-limit stop with the same diagnostics.
+- Reorganized `host/features/` into category folders: `input/` (pad input),
+  `audio/` (audio HLE), `gameplay/` (title, intro movie, charmake, field,
+  skit), `diagnostics/` and `io/`; includes, `CMakeLists.txt` and docs were
+  updated to the new paths.
 
 ## AOT coverage audit — nothing left to recompile (2026-12-13)
 

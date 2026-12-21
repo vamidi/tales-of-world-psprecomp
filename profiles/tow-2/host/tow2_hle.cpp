@@ -1,14 +1,14 @@
 #include "tow2_hle.h"
 #include "tow2_env.hpp"
-#include "features/tow2_pad_input.hpp"
-#include "features/tow2_intro_movie.hpp"
-#include "features/tow2_title_screen.hpp"
-#include "features/tow2_character_creation.hpp"
-#include "features/tow2_field.hpp"
-#include "features/tow2_audio.hpp"
-#include "features/tow2_io.hpp"
-#include "features/tow2_diagnostics.hpp"
-#include "features/tow2_skit.hpp"
+#include "features/input/tow2_pad_input.hpp"
+#include "features/gameplay/tow2_intro_movie.hpp"
+#include "features/gameplay/tow2_title_screen.hpp"
+#include "features/gameplay/tow2_character_creation.hpp"
+#include "features/gameplay/tow2_field.hpp"
+#include "features/audio/tow2_audio.hpp"
+#include "features/io/tow2_io.hpp"
+#include "features/diagnostics/tow2_diagnostics.hpp"
+#include "features/gameplay/tow2_skit.hpp"
 #include "tow2_isolated_aot.hpp"
 #include "kernel/tow2_kernel_objects.hpp"
 #include "kernel/tow2_memory_partitions.hpp"
@@ -60,25 +60,26 @@
 //   * feature modules own the game-flow models, audio/IO/font HLE and the
 //     reverse-engineering diagnostics (one class instance per module below).
 //
-// Dedicated feature modules live under host/features/ (each exposes a class
-// with private state; the core owns one instance of each):
-//   tow2_title_screen.{hpp,cpp}   title-screen state, reserved thread entries,
-//                                 archive/mount probes, GE draw stub.
-//   tow2_intro_movie.{hpp,cpp}    opening-movie PSMF decode, sceMpeg HLE,
-//                                 ringbuffer/AU model, movie diagnostics.
-//   tow2_pad_input.{hpp,cpp}      deterministic pad/analog scripts and the
-//                                 periodic "press Start to begin" helper.
-//   tow2_character_creation.{hpp,cpp} charmake archive flag, wait pump model,
-//                                 character allocation capture and traces.
-//   tow2_field.{hpp,cpp}          field/scene models (scenario restore, actor
-//                                 append, field control).
-//   tow2_diagnostics.{hpp,cpp}    tracing hooks and reverse-engineering probes.
-//   tow2_skit.{hpp,cpp}           skit advance pacing model and diagnostics.
-//   tow2_audio.{hpp,cpp}          sceAudio/sceSasCore/sceAtrac3plus HLE.
-//   tow2_io.{hpp,cpp}             IoFileMgr/ModuleMgr/EZBIND/UMD HLE.
-//   kernel/tow2_kernel.{hpp,cpp}  KernelCore owning partitions/scheduler/objects
-//                                 and SysMem/ThreadMan HLE registration.
-//   tow2_libfont.{hpp,cpp}        sceLibFont guest HLE over the host rasterizer.
+// Dedicated feature modules live under host/features/<category>/ (each exposes
+// a class with private state; the core owns one instance of each):
+//   gameplay/tow2_title_screen.{hpp,cpp}  title-screen state, reserved thread
+//                                         entries, archive/mount probes,
+//                                         GE draw stub.
+//   gameplay/tow2_intro_movie.{hpp,cpp}   opening-movie PSMF decode, sceMpeg
+//                                         HLE, ringbuffer/AU model.
+//   input/tow2_pad_input.{hpp,cpp}        deterministic pad/analog scripts and
+//                                         "press Start to begin" helper.
+//   gameplay/tow2_character_creation.{hpp,cpp} charmake flag, pump model,
+//                                         character allocation capture.
+//   gameplay/tow2_field.{hpp,cpp}         field/scene models (scenario restore,
+//                                         actor append, field control).
+//   diagnostics/tow2_diagnostics.{hpp,cpp} tracing hooks and RE probes.
+//   gameplay/tow2_skit.{hpp,cpp}          skit advance pacing and diagnostics.
+//   audio/tow2_audio.{hpp,cpp}            sceAudio/sceSasCore/sceAtrac3plus HLE.
+//   io/tow2_io.{hpp,cpp}                  IoFileMgr/ModuleMgr/EZBIND/UMD HLE.
+//   kernel/tow2_kernel.{hpp,cpp}          KernelCore owning partitions/scheduler/
+//                                         objects and SysMem/ThreadMan HLE.
+//   tow2_libfont.{hpp,cpp}                sceLibFont guest HLE over rasterizer.
 // Shared helpers: tow2_env.hpp (getenv_s wrapper), tow2_isolated_aot.*
 // (synchronous isolated guest calls used by probes/models). Kernel subsystem
 // classes live under host/kernel/.
@@ -109,7 +110,7 @@ namespace {
 
 // Top-of-user-RAM and module-start stack constants live in
 // kernel/tow2_scheduler.cpp. Title-screen thread entry addresses and state
-// live in features/tow2_title_screen.cpp.
+// live in features/gameplay/tow2_title_screen.cpp.
 
 // Boot-level display state. The real GE interpreter/presenter arrives in a
 // later phase; these values let the guest configure a framebuffer now.
@@ -354,7 +355,7 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
     g_diagnostics.set_archive_inspector(&features::io::IoFeature::inspect_archive_entry);
     g_diagnostics.register_hooks();
     // Title screen: reserved thread entries, GE draw stub and the
-    // movie-ended handoff live in features/tow2_title_screen.cpp.
+    // movie-ended handoff live in features/gameplay/tow2_title_screen.cpp.
     g_title_screen.register_hle(runtime);
     g_kernel_core.partitions().reset(user_arena_start);
     g_io.set_module_end(user_arena_start);
@@ -500,7 +501,7 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
     g_kernel_core.register_hle(runtime, kernel_callbacks);
 
     // Intro movie: sceDmacMemcpy (movie-frame present) + the full sceMpeg
-    // contract live in features/tow2_intro_movie.cpp.
+    // contract live in features/gameplay/tow2_intro_movie.cpp.
     features::intro_movie::IntroMovieFeature::Callbacks movie_callbacks;
     movie_callbacks.present_count = [] {
         return static_cast<std::uint32_t>(g_present_count);

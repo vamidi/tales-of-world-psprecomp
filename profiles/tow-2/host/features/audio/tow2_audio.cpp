@@ -2,9 +2,9 @@
 // tow2_audio.hpp for the owned state and environment switches.
 #include "tow2_audio.hpp"
 
-#include "../tow2_env.hpp"
+#include "tow2_env.hpp"
 
-#include "../tow2_audio.hpp"
+#include "../../tow2_audio.hpp"
 
 #include "psprecomp/common.hpp"
 

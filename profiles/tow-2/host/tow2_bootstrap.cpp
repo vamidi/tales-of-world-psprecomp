@@ -9,7 +9,7 @@
 #include "psprecomp/elf32.hpp"
 #include "psprecomp/runtime.hpp"
 #include "tow2_audio.hpp"
-#include "features/tow2_title_screen.hpp"
+#include "features/gameplay/tow2_title_screen.hpp"
 #include "tow2_hle.h"
 #include "tow2_window.hpp"
 

@@ -3,9 +3,9 @@
 #include "psprecomp/runtime.hpp"
 #include "kernel/tow2_scheduler.hpp"
 #include "kernel/tow2_kernel_objects.hpp"
-#include "features/tow2_intro_movie.hpp"
-#include "features/tow2_pad_input.hpp"
-#include "features/tow2_title_screen.hpp"
+#include "features/gameplay/tow2_intro_movie.hpp"
+#include "features/input/tow2_pad_input.hpp"
+#include "features/gameplay/tow2_title_screen.hpp"
 
 #include <cstdint>
 #include <filesystem>

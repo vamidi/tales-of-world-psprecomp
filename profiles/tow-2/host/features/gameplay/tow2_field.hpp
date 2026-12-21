@@ -2,7 +2,7 @@
 
 #include "psprecomp/runtime.hpp"
 #include "kernel/tow2_scheduler.hpp"
-#include "features/tow2_character_creation.hpp"
+#include "features/gameplay/tow2_character_creation.hpp"
 
 #include <cstdint>
 

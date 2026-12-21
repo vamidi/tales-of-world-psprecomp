@@ -41,8 +41,9 @@ profiles/tow-2/
   generated/       AOT C++ corpus (checked in once generated)
   host/            Profile HLE, bootstrap, renderer/audio/input
   host/kernel/     KernelCore + memory partitions, scheduler, kernel objects
-  host/features/   Feature modules: title, movie, pad, charmake, field, skit,
-                   diagnostics, audio, io
+  host/features/   Categorized feature modules:
+                     input/ (pad), audio/ (audio HLE), gameplay/ (title, movie,
+                     charmake, field, skit), diagnostics/, io/
   host/ge/         tow2_ge renderer units (renderer, vertex, GPU backend, config)
   scripts/         build, play and corpus-generation entry points
   game/            Local EBOOT/ISO (git-ignored)

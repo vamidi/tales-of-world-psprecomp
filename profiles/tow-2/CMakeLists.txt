@@ -28,15 +28,15 @@ set(TOW2_HOST_SOURCES
     host/kernel/tow2_scheduler.cpp
     host/kernel/tow2_kernel_objects.cpp
     host/kernel/tow2_kernel.cpp
-    host/features/tow2_pad_input.cpp
-    host/features/tow2_intro_movie.cpp
-    host/features/tow2_title_screen.cpp
-    host/features/tow2_character_creation.cpp
-    host/features/tow2_field.cpp
-    host/features/tow2_diagnostics.cpp
-    host/features/tow2_skit.cpp
-    host/features/tow2_audio.cpp
-    host/features/tow2_io.cpp
+    host/features/input/tow2_pad_input.cpp
+    host/features/gameplay/tow2_intro_movie.cpp
+    host/features/gameplay/tow2_title_screen.cpp
+    host/features/gameplay/tow2_character_creation.cpp
+    host/features/gameplay/tow2_field.cpp
+    host/features/diagnostics/tow2_diagnostics.cpp
+    host/features/gameplay/tow2_skit.cpp
+    host/features/audio/tow2_audio.cpp
+    host/features/io/tow2_io.cpp
     host/tow2_libfont.cpp
     host/tow2_audio_mix.cpp
     host/tow2_mpeg.cpp

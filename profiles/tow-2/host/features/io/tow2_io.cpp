@@ -2,7 +2,7 @@
 // the state owned by IoFeature and the environment switches.
 #include "tow2_io.hpp"
 
-#include "../tow2_env.hpp"
+#include "tow2_env.hpp"
 
 #include "psprecomp/common.hpp"
 #include "psprecomp/elf32.hpp"
@@ -241,7 +241,7 @@ std::int32_t IoFeature::open_host_file(psprecomp::Runtime &runtime,
     handle.writable = (flags & 3u) != 1u; // O_WRONLY or O_RDWR
     if (host_path.extension() == ".pmf") {
         // PSMF packets are 2048 bytes; the packet count drives ringbuffer
-        // accounting for the intro movie (features/tow2_intro_movie.cpp).
+        // accounting for the intro movie (features/gameplay/tow2_intro_movie.cpp).
         intro_movie_.note_pmf_source(
             host_path.string(), static_cast<std::uint32_t>(handle.size / 2048u));
     }
