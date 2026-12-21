@@ -45,8 +45,9 @@ set(TOW2_HOST_SOURCES
     host/tow2_ezbind.cpp
     host/tow2_ge.cpp
     host/tow2_window.cpp
-    host/ge/ge_renderer.cpp
-    host/ge/vcs_stubs.cpp)
+    host/ge/tow2_ge_renderer.cpp
+    host/ge/tow2_ge_vertex.cpp
+    host/ge/tow2_ge_stubs.cpp)
 
 set(TOW2_HOST_SOURCES_ABSOLUTE "")
 foreach(_tow2_host_source IN LISTS TOW2_HOST_SOURCES)

@@ -9,7 +9,7 @@ class Runtime;
 class GuestMemory;
 }
 
-namespace vcs {
+namespace tow2 {
 struct GeGpuDrawDescriptor;
 
 // Installs the complete VCS Project2DFX host port. Must be called after
@@ -48,4 +48,4 @@ void project2dfx_render_frame(psprecomp::GuestMemory &memory,
                               std::uint64_t vblank,
                               std::uint32_t display_framebuffer) noexcept;
 
-} // namespace vcs
+} // namespace tow2

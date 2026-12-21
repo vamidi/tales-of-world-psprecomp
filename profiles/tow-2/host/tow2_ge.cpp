@@ -4,14 +4,14 @@
 // guest's 32-bit display-list command stream (vertex/index addresses, primitive
 // commands, jumps/calls, finish/sync markers), manages the pending-list queue
 // and the GE callback, and hands rendering to the profile's software/GPU
-// renderer in ge/ge_renderer.cpp. `ge_set_framebuffer` syncs pending work and
+// renderer in ge/tow2_ge_renderer.cpp. `ge_set_framebuffer` syncs pending work and
 // presents the guest framebuffer through tow2_window.cpp.
 //
 // Guest GE display-list words are big-endian 32-bit: top byte is the command
 // opcode, low 24 bits its argument (constants kGeCommand* below).
 #include "tow2_ge.hpp"
 #include "tow2_window.hpp"
-#include "ge/ge_renderer.hpp"
+#include "ge/tow2_ge_renderer.hpp"
 #include "tow2_env.hpp"
 
 #include "psprecomp/common.hpp"
@@ -52,7 +52,7 @@ struct StackEntry {
 
 struct GeState {
     std::array<std::uint32_t, 256> commands{};
-    vcs::GeTransformState transform{};
+    tow2::GeTransformState transform{};
     std::uint32_t vertex_address{};
     std::uint32_t index_address{};
     std::uint32_t offset_address{};
@@ -199,7 +199,7 @@ bool run_list(psprecomp::Runtime &runtime, std::uint32_t list, std::uint32_t sta
         std::uint32_t next_pc = (pc + 4u) & 0x0FFFFFFFu;
 
         if (command >= 0x2Au && command <= 0x3Fu)
-            vcs::update_ge_transform_state(g_ge.transform, command, data);
+            tow2::update_ge_transform_state(g_ge.transform, command, data);
 
         switch (command) {
         case kGeCommandNop:
@@ -211,10 +211,10 @@ bool run_list(psprecomp::Runtime &runtime, std::uint32_t list, std::uint32_t sta
             g_ge.index_address = relative_address(data);
             break;
         case kGeCommandPrimitive: {
-            vcs::GeRenderStats stats{};
+            tow2::GeRenderStats stats{};
             std::string error;
             ++g_prim_count;
-            if (!vcs::render_ge_primitive(memory, g_ge.commands, g_ge.transform,
+            if (!tow2::render_ge_primitive(memory, g_ge.commands, g_ge.transform,
                                           g_ge.vertex_address, g_ge.index_address,
                                           data, stats, error, 1u)) {
                 if (!logged_error) {
@@ -268,9 +268,9 @@ bool run_list(psprecomp::Runtime &runtime, std::uint32_t list, std::uint32_t sta
             break;
         }
         case kGeCommandBoundingBox: {
-            vcs::GeBoundingBoxResult result{};
+            tow2::GeBoundingBoxResult result{};
             std::string error;
-            if (vcs::test_ge_bounding_box(memory, g_ge.commands, g_ge.transform,
+            if (tow2::test_ge_bounding_box(memory, g_ge.commands, g_ge.transform,
                                           g_ge.vertex_address, g_ge.index_address,
                                           data & 0xFFFFu, result, error)) {
                 g_ge.bounding_box_visible = result.visible;
@@ -367,7 +367,7 @@ bool run_list(psprecomp::Runtime &runtime, std::uint32_t list, std::uint32_t sta
 void ge_reset() {
     g_ge = GeState{};
     g_pending_ge_lists.clear();
-    vcs::reset_ge_transform_state(g_ge.transform);
+    tow2::reset_ge_transform_state(g_ge.transform);
     g_framebuffer = 0u;
     g_framebuffer_stride = 0u;
     g_framebuffer_format = 0u;

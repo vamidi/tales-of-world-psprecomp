@@ -6,7 +6,7 @@
 #include <cstdint>
 #include <string>
 
-namespace vcs {
+namespace tow2 {
 
 // Matrix state is separate from the 256 GE command registers. Matrix DATA commands
 // auto-increment an internal cursor, so retaining only the latest command word loses
@@ -131,4 +131,4 @@ struct GePhaseTotals {
 [[nodiscard]] GePhaseTotals ge_phase_totals() noexcept;
 void reset_ge_phase_totals() noexcept;
 
-} // namespace vcs
+} // namespace tow2

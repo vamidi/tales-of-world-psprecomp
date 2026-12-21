@@ -2,7 +2,7 @@
 
 #include <cstdint>
 
-namespace vcs {
+namespace tow2 {
 
 struct GeGpuDrawDescriptor;
 
@@ -17,4 +17,4 @@ void fps_overlay_observe_draw(const GeGpuDrawDescriptor &draw,
 // speed VCS frame cadence reads 30 FPS; this is deliberately not vblank Hz.
 void fps_overlay_render_frame(std::uint32_t selected_framebuffer) noexcept;
 
-} // namespace vcs
+} // namespace tow2

@@ -7,7 +7,7 @@
 #include <string>
 #include <vector>
 
-namespace vcs {
+namespace tow2 {
 
 enum class GeGpuBackendKind : std::uint8_t {
     Software,
@@ -597,4 +597,4 @@ void ge_gpu_backend_mark_window_presented() noexcept;
 [[nodiscard]] GeGpuBackendReport ge_gpu_backend_report();
 [[nodiscard]] const char *ge_gpu_backend_name(GeGpuBackendKind kind) noexcept;
 
-} // namespace vcs
+} // namespace tow2

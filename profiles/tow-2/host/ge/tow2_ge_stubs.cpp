@@ -2,16 +2,16 @@
 // software GE rasterizer in the ToW1 profile. ToW1 runs the software path only;
 // the DirectX 12/VCS-specific portions are deliberately inert here.
 
-#include "ge_gpu_backend.hpp"
-#include "vcs_config.hpp"
-#include "vcs_fps_overlay.hpp"
-#include "vcs_project2dfx.hpp"
+#include "tow2_ge_gpu_backend.hpp"
+#include "tow2_ge_config.hpp"
+#include "tow2_ge_fps_overlay.hpp"
+#include "tow2_ge_project2dfx.hpp"
 
 #include <span>
 #include <string>
 #include <vector>
 
-namespace vcs {
+namespace tow2 {
 
 const VcsConfiguration &vcs_configuration() {
     static const VcsConfiguration configuration{};
@@ -103,4 +103,4 @@ void ge_gpu_backend_mark_window_presented() noexcept {}
 GeGpuBackendReport ge_gpu_backend_report() { return {}; }
 const char *ge_gpu_backend_name(GeGpuBackendKind) noexcept { return "software"; }
 
-} // namespace vcs
+} // namespace tow2

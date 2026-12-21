@@ -5,7 +5,7 @@
 #include <string>
 #include <vector>
 
-namespace vcs {
+namespace tow2 {
 
 enum class DisplayResolutionMode : std::uint8_t {
     PspNative,
@@ -294,4 +294,4 @@ void initialize_vcs_configuration(const std::filesystem::path &executable_direct
     const VcsConfiguration &configuration,
     std::uint32_t surface_width, std::uint32_t surface_height) noexcept;
 
-} // namespace vcs
+} // namespace tow2
