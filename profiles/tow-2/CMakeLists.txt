@@ -27,6 +27,7 @@ set(TOW2_HOST_SOURCES
     host/kernel/tow2_memory_partitions.cpp
     host/kernel/tow2_scheduler.cpp
     host/kernel/tow2_kernel_objects.cpp
+    host/kernel/tow2_kernel.cpp
     host/features/tow2_pad_input.cpp
     host/features/tow2_intro_movie.cpp
     host/features/tow2_title_screen.cpp

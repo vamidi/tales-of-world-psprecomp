@@ -13,6 +13,7 @@
 #include "kernel/tow2_kernel_objects.hpp"
 #include "kernel/tow2_memory_partitions.hpp"
 #include "kernel/tow2_scheduler.hpp"
+#include "kernel/tow2_kernel.hpp"
 
 #include "tow2_ge.hpp"
 #include "tow2_hostfont.hpp"
@@ -83,6 +84,8 @@
 //   tow2_skit.{hpp,cpp}           skit advance pacing model and diagnostics.
 //   tow2_audio.{hpp,cpp}          sceAudio/sceSasCore/sceAtrac3plus HLE.
 //   tow2_io.{hpp,cpp}             IoFileMgr/ModuleMgr/EZBIND/UMD HLE.
+//   kernel/tow2_kernel.{hpp,cpp}  KernelCore owning partitions/scheduler/objects
+//                                 and SysMem/ThreadMan HLE registration.
 //   tow2_libfont.{hpp,cpp}        sceLibFont guest HLE over the host rasterizer.
 // Shared helpers: tow2_env.hpp (getenv_s wrapper), tow2_isolated_aot.*
 // (synchronous isolated guest calls used by probes/models). Kernel subsystem
@@ -129,52 +132,30 @@ std::int32_t g_savedata_status = 0;
 std::int32_t g_osk_status = 0;
 std::uint32_t g_osk_params = 0u;
 
-bool thread_diag() {
-    static const bool enabled = tow2::env_present("PSPRECOMP_THREAD_DIAG");
-    return enabled;
-}
-
-bool partition_diag() {
-    static const bool enabled = tow2::env_present("PSPRECOMP_PARTITION_DIAG");
-    return enabled;
-}
-
-bool file_diag() {
-    static const bool enabled = tow2::env_present("PSPRECOMP_FILE_DIAG");
-    return enabled;
-}
-
-bool module_diag() {
-    static const bool enabled = tow2::env_present("PSPRECOMP_MODULE_DIAG");
-    return enabled;
-}
-
 std::uint64_t g_present_count = 0u;
 
 // Kernel subsystems: partition arena, thread scheduler and kernel objects.
 // The scheduler uses the partition bump pointer as its stack floor; kernel
 // objects block and wake threads through the scheduler.
-MemoryPartitions g_partitions;
-Scheduler g_scheduler(g_partitions);
-KernelObjects g_kernel(g_scheduler);
+KernelCore g_kernel_core;
 
 // Host services owned by this HLE core. They have no static mutable globals of
 // their own; all feature state lives inside these instances and is configured
 // in register_hle()/register_overrides() before the runtime starts.
 features::pad_input::PadInputFeature g_pad_input;
 features::intro_movie::IntroMovieFeature g_intro_movie;
-features::title_screen::TitleScreenFeature g_title_screen(g_scheduler, g_partitions);
-features::character_creation::CharacterCreationFeature g_character_creation(g_scheduler);
-features::io::IoFeature g_io(g_scheduler, g_intro_movie, g_character_creation,
+features::title_screen::TitleScreenFeature g_title_screen(g_kernel_core.scheduler(), g_kernel_core.partitions());
+features::character_creation::CharacterCreationFeature g_character_creation(g_kernel_core.scheduler());
+features::io::IoFeature g_io(g_kernel_core.scheduler(), g_intro_movie, g_character_creation,
                              g_title_screen);
-features::field::FieldFeature g_field(g_scheduler, g_present_count,
+features::field::FieldFeature g_field(g_kernel_core.scheduler(), g_present_count,
                                       g_character_creation);
 features::diagnostics::DiagnosticsFeature g_diagnostics(
-    g_scheduler, g_kernel, g_pad_input, g_title_screen, g_intro_movie,
+    g_kernel_core.scheduler(), g_kernel_core.objects(), g_pad_input, g_title_screen, g_intro_movie,
     g_present_count);
-features::skit::SkitFeature g_skit(g_scheduler, g_present_count);
-features::audio::AudioFeature g_audio(g_scheduler, g_present_count);
-LibFontFeature g_libfont(g_scheduler);
+features::skit::SkitFeature g_skit(g_kernel_core.scheduler(), g_present_count);
+features::audio::AudioFeature g_audio(g_kernel_core.scheduler(), g_present_count);
+LibFontFeature g_libfont(g_kernel_core.scheduler());
 
 constexpr std::uint32_t kIsolatedReturnSentinel = 0xDEADBEEFu;
 // GE finish callback registered through sceGeSetCallback. The guest render
@@ -206,11 +187,11 @@ void fire_ge_callback(psprecomp::Runtime &runtime,
                   << " pc=" << psprecomp::hex32(callback_ctx.pc) << "\n";
     }
     if (tow2::env_present("PSPRECOMP_TOW2_GE_CB_DIAG") &&
-        g_scheduler.now_us() >= 10000000u) {
+        g_kernel_core.scheduler().now_us() >= 10000000u) {
         std::uint32_t flag = 0u;
         if (runtime.memory().contains(0x09FA3DF0u, 4u))
             flag = runtime.memory().load32(0x09FA3DF0u);
-        std::cerr << "[tow2-ge-cb] t_us=" << g_scheduler.now_us()
+        std::cerr << "[tow2-ge-cb] t_us=" << g_kernel_core.scheduler().now_us()
                   << " call=" << g_ge_callback_calls
                   << " ok=" << (ok ? 1 : 0)
                   << " func=" << psprecomp::hex32(g_ge_callback_func)
@@ -312,52 +293,6 @@ void dump_tow2_ge_list(psprecomp::Runtime &rt, std::uint32_t address,
     std::cerr << "\n";
 }
 
-void starvation_preempt(psprecomp::Runtime &runtime, psprecomp::AllegrexContext &ctx) {
-    // Approximate execution-driven time and model the vblank/timer signal the
-    // title's SleepSema wait depends on.
-    static const bool vblank_sema =
-        !tow2::env_present("PSPRECOMP_TOW2_NO_VBLANK_SEMA");
-    if (vblank_sema) {
-        g_scheduler.advance_time(5000u);
-        g_kernel.handle_vblank_tick(g_scheduler, g_title_screen.mount_thread_uid());
-    }
-    g_scheduler.preempt_current(runtime, ctx);
-}
-
-void delete_thread(psprecomp::Runtime &runtime, psprecomp::AllegrexContext &ctx) {
-    const std::int32_t uid = static_cast<std::int32_t>(ctx.gpr[4]);
-    if (uid == g_scheduler.current_uid()) {
-        // sceKernelDeleteThread is specified for other (dormant) threads, but
-        // some titles use it as an exit path. Preserve that behavior.
-        g_scheduler.complete_current_thread(runtime, ctx);
-        return;
-    }
-    const Scheduler::ThreadRecord *target = g_scheduler.find_thread(uid);
-    if (target == nullptr) {
-        ctx.set_gpr(2, 0x80020198u); // UNKNOWN_THID
-        return;
-    }
-
-    // Copy the fields used by diagnostics/features before running callbacks:
-    // the title handoff spawns threads and can rehash the thread table.
-    const std::string name = target->name;
-    const std::uint32_t pc = target->context.pc;
-    g_intro_movie.note_thread_deleted(runtime, ctx, name);
-    if (thread_diag()) {
-        std::cerr << "[tow2] delete thread uid=" << uid << " name=\"" << name
-                  << "\" pc=" << psprecomp::hex32(pc) << "\n";
-    }
-    // Title-screen handoff: the module checks PSPRECOMP_TOW2_TITLE_TRIGGER
-    // itself and does nothing for ordinary thread deletions.
-    if (name == "soundThread" &&
-        g_title_screen.on_sound_thread_deleted(runtime, ctx)) {
-        g_diagnostics.on_title_mount_started();
-    }
-
-    g_scheduler.remove_thread(runtime, uid);
-    ctx.set_gpr(2, 0u);
-}
-
 // ---------------------------------------------------------------------------
 // sceUtility system parameters and the non-interactive savedata dialog
 // ---------------------------------------------------------------------------
@@ -418,7 +353,7 @@ void report_threads() {
 void register_overrides(psprecomp::Runtime &runtime) {
     // Scripted pad/analog input and the opt-in menu button-state trace.
     g_pad_input.register_overrides(runtime,
-                                   [] { return g_scheduler.now_us(); });
+                                   [] { return g_kernel_core.scheduler().now_us(); });
     g_character_creation.register_overrides(runtime);
     g_diagnostics.register_overrides(runtime);
 }
@@ -429,14 +364,13 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
     // Title screen: reserved thread entries, GE draw stub and the
     // movie-ended handoff live in features/tow2_title_screen.cpp.
     g_title_screen.register_hle(runtime);
-    g_partitions.reset(user_arena_start);
+    g_kernel_core.partitions().reset(user_arena_start);
     g_io.set_module_end(user_arena_start);
     g_diagnostics.run_startup_probes(runtime, user_arena_start);
     g_io.load_libfile_module(runtime,
         runtime.game_root() / "PSP_GAME/USRDIR/module/libfile.prx");
     g_title_screen.set_mount_thread_uid(-1);
-    g_scheduler.initialize(runtime);
-    g_kernel.reset();
+    g_kernel_core.initialize_runtime(runtime);
 
     runtime.register_hle("SysMemUserForUser", 0x7591C7DBu, // sceKernelSetCompiledSdkVersion
         [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) { ctx.set_gpr(2, 0u); });
@@ -468,12 +402,12 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
         });
     runtime.register_hle("UtilsForUser", 0x91E4F6A7u, // sceKernelLibcClock
         [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
-            ctx.set_gpr(2, static_cast<std::uint32_t>(g_scheduler.now_us()));
+            ctx.set_gpr(2, static_cast<std::uint32_t>(g_kernel_core.scheduler().now_us()));
         });
     runtime.register_hle("UtilsForUser", 0x27CC57F0u, // sceKernelLibcTime
         [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
             const std::uint32_t seconds =
-                static_cast<std::uint32_t>(g_scheduler.now_us() / 1000000u);
+                static_cast<std::uint32_t>(g_kernel_core.scheduler().now_us() / 1000000u);
             if (ctx.gpr[4] != 0u && rt.memory().contains(ctx.gpr[4], 4u))
                 rt.memory().store32(ctx.gpr[4], seconds);
             ctx.set_gpr(2, seconds);
@@ -481,9 +415,9 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
     runtime.register_hle("UtilsForUser", 0x71EC4271u, // sceKernelLibcGettimeofday
         [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
             const std::uint32_t seconds =
-                static_cast<std::uint32_t>(g_scheduler.now_us() / 1000000u);
+                static_cast<std::uint32_t>(g_kernel_core.scheduler().now_us() / 1000000u);
             const std::uint32_t microseconds =
-                static_cast<std::uint32_t>(g_scheduler.now_us() % 1000000u);
+                static_cast<std::uint32_t>(g_kernel_core.scheduler().now_us() % 1000000u);
             if (ctx.gpr[4] != 0u && rt.memory().contains(ctx.gpr[4], 8u)) {
                 rt.memory().store32(ctx.gpr[4], seconds);
                 rt.memory().store32(ctx.gpr[4] + 4u, microseconds);
@@ -554,289 +488,24 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
     runtime.register_hle("scePower", 0xDFA8BAF8u, // scePowerUnregisterCallback
         [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) { ctx.set_gpr(2, 0u); });
 
-    runtime.register_hle("SysMemUserForUser", 0x237DBD4Fu, // sceKernelAllocPartitionMemory
+    KernelCore::Callbacks kernel_callbacks;
+    kernel_callbacks.movie_video_eof = [] { return g_intro_movie.video_eof(); };
+    kernel_callbacks.note_thread_deleted =
+        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx,
+           const std::string &name) {
+            g_intro_movie.note_thread_deleted(rt, ctx, name);
+        };
+    kernel_callbacks.on_sound_thread_deleted =
         [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
-            const std::uint32_t name_pointer = ctx.gpr[5];
-            const std::uint32_t size = ctx.gpr[7];
-            std::string name = "partition";
-            if (name_pointer != 0u && rt.memory().contains(name_pointer, 1u)) {
-                name = rt.memory().read_c_string(name_pointer, 128u);
-            }
-            const MemoryPartitions::Allocation alloc = g_partitions.allocate(
-                rt, size, g_scheduler.next_stack_top(), name);
-            if (alloc.error != 0u) {
-                ctx.set_gpr(2, alloc.error); // NO_MEMORY
-                return;
-            }
-            if (thread_diag() || partition_diag()) {
-                std::cerr << "[tow2] partition alloc uid=" << alloc.uid << " name=\"" << name
-                          << "\" addr=" << psprecomp::hex32(alloc.address)
-                          << " size=" << psprecomp::hex32(alloc.size)
-                          << " next=" << psprecomp::hex32(g_partitions.next_address())
-                          << " stack_top=" << psprecomp::hex32(g_scheduler.next_stack_top())
-                          << "\n";
-            }
-            ctx.set_gpr(2, static_cast<std::uint32_t>(alloc.uid));
-        });
-    runtime.register_hle("SysMemUserForUser", 0x9D9A5BA1u, // sceKernelGetBlockHeadAddr
-        [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
-            const auto uid = static_cast<std::int32_t>(ctx.gpr[4]);
-            const MemoryPartitions::Block *block = g_partitions.find(uid);
-            ctx.set_gpr(2, block != nullptr ? block->address : 0u);
-        });
-    runtime.register_hle("SysMemUserForUser", 0xB6D61D02u, // sceKernelFreePartitionMemory
-        [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
-            const auto uid = static_cast<std::int32_t>(ctx.gpr[4]);
-            ctx.set_gpr(2, g_partitions.free_block(uid) ? 0u : 0x800200CBu);
-        });
-    runtime.register_hle("SysMemUserForUser", 0xA291F107u, // sceKernelMaxFreeMemSize
-        [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
-            ctx.set_gpr(2, g_partitions.max_free_size(g_scheduler.next_stack_top()));
-        });
-
-    // Raw block allocator: Alloc returns a UID; GetMemoryBlockAddr writes the
-    // guest address to the caller's pointer. The game uses this for its heap.
-    runtime.register_hle("SysMemUserForUser", 0xFE707FDFu, // sceKernelAllocMemoryBlock
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
-            const std::uint32_t name_pointer = ctx.gpr[4];
-            const std::uint32_t size = ctx.gpr[6];
-            const std::uint32_t params = ctx.gpr[7];
-            if (params != 0u && rt.memory().contains(params, 4u) &&
-                rt.memory().load32(params) != 4u) {
-                ctx.set_gpr(2, 0x800200D3u);
-                return;
-            }
-            std::string name = "memblock";
-            if (name_pointer != 0u && rt.memory().contains(name_pointer, 1u)) {
-                name = rt.memory().read_c_string(name_pointer, 128u);
-            }
-            const MemoryPartitions::Allocation alloc = g_partitions.allocate(
-                rt, size, g_scheduler.next_stack_top(), name);
-            if (alloc.error != 0u) {
-                ctx.set_gpr(2, alloc.error); // NO_MEMORY
-                return;
-            }
-            if (thread_diag() || partition_diag()) {
-                std::cerr << "[tow2] memblock alloc uid=" << alloc.uid << " name=\"" << name
-                          << "\" addr=" << psprecomp::hex32(alloc.address)
-                          << " size=" << psprecomp::hex32(alloc.size) << "\n";
-            }
-            ctx.set_gpr(2, static_cast<std::uint32_t>(alloc.uid));
-        });
-    runtime.register_hle("SysMemUserForUser", 0xDB83A952u, // sceKernelGetMemoryBlockAddr
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
-            const auto uid = static_cast<std::int32_t>(ctx.gpr[4]);
-            const std::uint32_t out_pointer = ctx.gpr[5];
-            const MemoryPartitions::Block *block = g_partitions.find(uid);
-            if (block == nullptr) {
-                ctx.set_gpr(2, 0x800200D3u);
-                return;
-            }
-            if (out_pointer != 0u && rt.memory().contains(out_pointer, 4u)) {
-                rt.memory().store32(out_pointer, block->address);
-            }
-            ctx.set_gpr(2, 0u);
-        });
-    runtime.register_hle("SysMemUserForUser", 0x50F61D8Au, // sceKernelFreeMemoryBlock
-        [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
-            const auto uid = static_cast<std::int32_t>(ctx.gpr[4]);
-            ctx.set_gpr(2, g_partitions.free_block(uid) ? 0u : 0x800200D3u);
-        });
-
-    runtime.register_hle("Kernel_Library", 0x092968F4u, // sceKernelCpuSuspendIntr
-        [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) { ctx.set_gpr(2, 0u); });
-    runtime.register_hle("Kernel_Library", 0x5F10D406u, // sceKernelCpuResumeIntr
-        [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) { ctx.set_gpr(2, 0u); });
-
-    runtime.register_hle("ThreadManForUser", 0xE1619D7Cu, // sceKernelSysClock2USecWide
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
-            const std::uint64_t clock =
-                static_cast<std::uint64_t>(ctx.gpr[4]) |
-                (static_cast<std::uint64_t>(ctx.gpr[5]) << 32u);
-            const std::uint32_t usec_pointer = ctx.gpr[6];
-            const std::uint32_t sec_pointer = ctx.gpr[7];
-            if (usec_pointer != 0u && rt.memory().contains(usec_pointer, 4u)) {
-                rt.memory().store32(usec_pointer,
-                                    static_cast<std::uint32_t>(clock % 1000000u));
-            }
-            if (sec_pointer != 0u && rt.memory().contains(sec_pointer, 4u)) {
-                rt.memory().store32(sec_pointer,
-                                    static_cast<std::uint32_t>(clock / 1000000u));
-            }
-            ctx.set_gpr(2, 0u);
-        });
-    runtime.register_hle("ThreadManForUser", 0x110DEC9Au, // sceKernelUSec2SysClock
-        [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
-            ctx.set_gpr(2, ctx.gpr[4]);
-            ctx.set_gpr(3, 0u);
-        });
-    runtime.register_hle("ThreadManForUser", 0x369ED59Du, // sceKernelGetSystemTimeLow
-        [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
-            ctx.set_gpr(2, static_cast<std::uint32_t>(g_scheduler.now_us()));
-        });
-    runtime.register_hle("ThreadManForUser", 0x82BC5777u, // sceKernelGetSystemTimeWide
-        [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
-            ctx.set_gpr(2, static_cast<std::uint32_t>(g_scheduler.now_us()));
-            ctx.set_gpr(3, static_cast<std::uint32_t>(g_scheduler.now_us() >> 32u));
-        });
-
-    runtime.register_hle("ThreadManForUser", 0x9ACE131Eu, // sceKernelSleepThread
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { g_scheduler.hle_sleep_thread(rt, ctx); });
-    runtime.register_hle("ThreadManForUser", 0xD59EAD2Fu, // sceKernelWakeupThread
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { g_scheduler.hle_wakeup_thread(rt, ctx); });
-    runtime.register_hle("ThreadManForUser", 0x82826F70u, // sceKernelSleepThreadCB
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
-            // Spin only the title mount thread: it is created at the movie
-            // handoff, so boot is unaffected. This keeps it runnable (priority
-            // 17) and prevents the scheduler from resuming user_main (63)
-            // before the mount and its asset dispatch have run.
-            if (g_title_screen.mount_thread_uid() >= 0 &&
-                g_scheduler.current_uid() == g_title_screen.mount_thread_uid() &&
-                tow2::env_present("PSPRECOMP_TOW2_MOUNT_SPIN")) {
-                ctx.set_gpr(2, 0u);
-                return;
-            }
-            if (tow2::env_present("PSPRECOMP_TOW2_SLEEP_CB_NOW")) {
-                g_scheduler.hle_delay_current_thread(rt, ctx, 1000u);
-                return;
-            }
-            // The module pump (0x08A6C3D8) signals SleepSema and then calls
-            // SleepThreadCB from 0x08A70418, expecting the frame interrupt to
-            // resume it. No guest WakeupThread ever targets that thread, and
-            // the title has no alarm/vblank-handler imports, so the only
-            // frame-paced source is the vblank tick. Model that wakeup here;
-            // other SleepThreadCB users keep true indefinite-sleep semantics.
-            if (ctx.gpr[31] == 0x08A70420u &&
-                !tow2::env_present("PSPRECOMP_TOW2_SLEEP_CB_INFINITE")) {
-                g_scheduler.hle_delay_current_thread(rt, ctx, 16683u);
-                return;
-            }
-            g_scheduler.hle_sleep_thread(rt, ctx);
-        });
-
-    runtime.register_hle("ThreadManForUser", 0x8125221Du, // sceKernelCreateMbx
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { g_kernel.hle_create_mbx(rt, ctx); });
-    runtime.register_hle("ThreadManForUser", 0xE9B3061Eu, // sceKernelSendMbx
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { g_kernel.hle_send_mbx(rt, ctx); });
-    runtime.register_hle("ThreadManForUser", 0x18260574u, // sceKernelReceiveMbx
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { g_kernel.hle_receive_mbx(rt, ctx); });
-    runtime.register_hle("ThreadManForUser", 0x0D81716Au, // sceKernelPollMbx
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { g_kernel.hle_poll_mbx(rt, ctx); });
-    runtime.register_hle("ThreadManForUser", 0x86255ADAu, // sceKernelDeleteMbx
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { g_kernel.hle_delete_mbx(rt, ctx); });
-
-    runtime.register_hle("ThreadManForUser", 0x55C20A00u, // sceKernelCreateEventFlag
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { g_kernel.hle_create_event_flag(rt, ctx); });
-    runtime.register_hle("ThreadManForUser", 0x1FB15A32u, // sceKernelSetEventFlag
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { g_kernel.hle_set_event_flag(rt, ctx, g_intro_movie.video_eof()); });
-    runtime.register_hle("ThreadManForUser", 0x812346E4u, // sceKernelClearEventFlag
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { g_kernel.hle_clear_event_flag(rt, ctx, g_intro_movie.video_eof()); });
-    runtime.register_hle("ThreadManForUser", 0x402FCF22u, // sceKernelWaitEventFlag
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { g_kernel.hle_wait_event_flag(rt, ctx, g_intro_movie.video_eof()); });
-    runtime.register_hle("ThreadManForUser", 0x30FD48F0u, // sceKernelPollEventFlag
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { g_kernel.hle_poll_event_flag(rt, ctx, g_intro_movie.video_eof()); });
-    runtime.register_hle("ThreadManForUser", 0xA66B0120u, // sceKernelReferEventFlagStatus
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { g_kernel.hle_refer_event_flag_status(rt, ctx); });
-    runtime.register_hle("ThreadManForUser", 0xEF9E4C70u, // sceKernelDeleteEventFlag
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { g_kernel.hle_delete_event_flag(rt, ctx); });
-
-    runtime.register_hle("ThreadManForUser", 0xB7D098C6u, // sceKernelCreateMutex
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { g_kernel.hle_create_mutex(rt, ctx); });
-    runtime.register_hle("ThreadManForUser", 0xB011B11Fu, // sceKernelLockMutex
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { g_kernel.hle_lock_mutex(rt, ctx); });
-    runtime.register_hle("ThreadManForUser", 0x6B30100Fu, // sceKernelUnlockMutex
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { g_kernel.hle_unlock_mutex(rt, ctx); });
-    runtime.register_hle("ThreadManForUser", 0xF8170FBEu, // sceKernelDeleteMutex
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { g_kernel.hle_delete_mutex(rt, ctx); });
-
-    runtime.register_hle("ThreadManForUser", 0xD6DA4BA1u, // sceKernelCreateSema
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { g_kernel.hle_create_semaphore(rt, ctx); });
-    runtime.register_hle("ThreadManForUser", 0x4E3A1105u, // sceKernelWaitSema
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { g_kernel.hle_wait_semaphore(rt, ctx); });
-    runtime.register_hle("ThreadManForUser", 0x6D212BACu, // sceKernelWaitSemaCB
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { g_kernel.hle_wait_semaphore(rt, ctx); });
-    runtime.register_hle("ThreadManForUser", 0x3F53E640u, // sceKernelSignalSema
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { g_kernel.hle_signal_semaphore(rt, ctx, g_title_screen.mount_thread_uid()); });
-    runtime.register_hle("ThreadManForUser", 0x58B1F937u, // sceKernelPollSema
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { g_kernel.hle_poll_semaphore(rt, ctx); });
-    runtime.register_hle("ThreadManForUser", 0x28B6489Cu, // sceKernelDeleteSema
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { g_kernel.hle_delete_semaphore(rt, ctx); });
-
-    runtime.register_hle("ThreadManForUser", 0xE81CAF8Fu, // sceKernelCreateCallback
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { g_kernel.hle_create_callback(rt, ctx); });
-    runtime.register_hle("ThreadManForUser", 0xEDBA5844u, // sceKernelDeleteCallback
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { g_kernel.hle_delete_callback(rt, ctx); });
-    runtime.register_hle("ThreadManForUser", 0x2A3D44FFu, // sceKernelGetCallbackCount
-        [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) { ctx.set_gpr(2, 0u); });
-    runtime.register_hle("ThreadManForUser", 0x349D6D6Cu, // sceKernelCheckCallback
-        [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) { ctx.set_gpr(2, 0u); });
-
-    runtime.register_hle("ThreadManForUser", 0x446D8DE6u, // sceKernelCreateThread
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { g_scheduler.hle_create_thread(rt, ctx); });
-    runtime.register_hle("ThreadManForUser", 0xF475845Du, // sceKernelStartThread
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { g_scheduler.hle_start_thread(rt, ctx); });
-    runtime.register_hle("ThreadManForUser", 0xAA73C935u, // sceKernelExitThread
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
-            if (Scheduler::ThreadRecord *current =
-                    g_scheduler.find_thread(g_scheduler.current_uid());
-                current != nullptr) {
-                current->exit_status = ctx.gpr[4];
-            }
-            g_scheduler.complete_current_thread(rt, ctx);
-        });
-    runtime.register_hle("ThreadManForUser", 0x809CE29Bu, // sceKernelExitDeleteThread
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
-            if (Scheduler::ThreadRecord *current =
-                    g_scheduler.find_thread(g_scheduler.current_uid());
-                current != nullptr) {
-                current->exit_status = ctx.gpr[4];
-            }
-            g_scheduler.complete_current_thread(rt, ctx);
-        });
-    runtime.register_hle("ThreadManForUser", 0x9FA03CD3u, // sceKernelDeleteThread
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
-            delete_thread(rt, ctx);
-        });
-    runtime.register_hle("ThreadManForUser", 0x293B45B8u, // sceKernelGetThreadId
-        [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
-            ctx.set_gpr(2, static_cast<std::uint32_t>(g_scheduler.current_uid()));
-        });
-    runtime.register_hle("ThreadManForUser", 0xCEADEB47u, // sceKernelDelayThread
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
-            g_scheduler.hle_delay_current_thread(rt, ctx, ctx.gpr[4]);
-        });
-    runtime.register_hle("ThreadManForUser", 0x68DA9E36u, // sceKernelDelayThreadCB
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
-            g_scheduler.hle_delay_current_thread(rt, ctx, ctx.gpr[4]);
-        });
-    runtime.register_hle("ThreadManForUser", 0x278C0DF5u, // sceKernelWaitThreadEnd
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { g_scheduler.hle_wait_thread_end(rt, ctx); });
-    runtime.register_hle("ThreadManForUser", 0x840E8133u, // sceKernelWaitThreadEndCB
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) { g_scheduler.hle_wait_thread_end(rt, ctx); });
-    runtime.register_hle("ThreadManForUser", 0x71BC9871u, // sceKernelChangeThreadPriority
-        [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
-            std::int32_t uid = static_cast<std::int32_t>(ctx.gpr[4]);
-            if (uid == 0) uid = g_scheduler.current_uid();
-            Scheduler::ThreadRecord *thread = g_scheduler.find_thread(uid);
-            if (thread == nullptr) {
-                ctx.set_gpr(2, 0x80020198u);
-                return;
-            }
-            thread->priority = ctx.gpr[5];
-            ctx.set_gpr(2, 0u);
-        });
-    runtime.register_hle("ThreadManForUser", 0xEA748E31u, // sceKernelChangeCurrentThreadAttr
-        [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
-            const std::uint32_t attributes = ctx.gpr[4];
-            const std::uint32_t mask = ctx.gpr[5];
-            Scheduler::ThreadRecord *current =
-                g_scheduler.find_thread(g_scheduler.current_uid());
-            if (current != nullptr) {
-                current->attributes =
-                    (current->attributes & ~mask) | (attributes & mask);
-            }
-            ctx.set_gpr(2, 0u);
-        });
+            return g_title_screen.on_sound_thread_deleted(rt, ctx);
+        };
+    kernel_callbacks.on_title_mount_started = [] {
+        g_diagnostics.on_title_mount_started();
+    };
+    kernel_callbacks.title_mount_thread_uid = [] {
+        return g_title_screen.mount_thread_uid();
+    };
+    g_kernel_core.register_hle(runtime, kernel_callbacks);
 
     // Intro movie: sceDmacMemcpy (movie-frame present) + the full sceMpeg
     // contract live in features/tow2_intro_movie.cpp.
@@ -847,7 +516,7 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
     movie_callbacks.reset_event_flag = [](psprecomp::Runtime &api,
                                           const std::string &name,
                                           std::uint32_t pattern) {
-        return g_kernel.reset_named_event_flag(api, name, pattern);
+        return g_kernel_core.objects().reset_named_event_flag(api, name, pattern);
     };
     g_intro_movie.register_hle(runtime, movie_callbacks);
 
@@ -1029,28 +698,28 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
         });
     runtime.register_hle("sceDisplay", 0x36CDFADEu, // sceDisplayWaitVblankStart
         [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
-            g_scheduler.advance_time(16683u);
+            g_kernel_core.scheduler().advance_time(16683u);
             ctx.set_gpr(2, 0u);
         });
     runtime.register_hle("sceDisplay", 0x46F186C3u, // sceDisplayWaitVblankStartCB
         [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
-            g_scheduler.advance_time(16683u);
+            g_kernel_core.scheduler().advance_time(16683u);
             ctx.set_gpr(2, 0u);
         });
     runtime.register_hle("sceDisplay", 0x8EB9EC49u, // sceDisplayWaitVblankCB
         [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
-            g_scheduler.advance_time(16683u);
+            g_kernel_core.scheduler().advance_time(16683u);
             ctx.set_gpr(2, 0u);
         });
     runtime.register_hle("sceDisplay", 0x984C27E7u, // sceDisplayWaitVblank
         [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
-            g_scheduler.advance_time(16683u);
+            g_kernel_core.scheduler().advance_time(16683u);
             ctx.set_gpr(2, 0u);
         });
     runtime.register_hle("sceDisplay", 0x9C6EAAD7u, // sceDisplayGetVcount
         [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
             const std::uint32_t vcount =
-                static_cast<std::uint32_t>(g_scheduler.now_us() / 16683u);
+                static_cast<std::uint32_t>(g_kernel_core.scheduler().now_us() / 16683u);
             g_intro_movie.observe_vcount(rt, ctx, vcount);
             ctx.set_gpr(2, vcount);
         });
@@ -1081,7 +750,7 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
                 ctx.set_gpr(2, 0u);
                 return;
             }
-            std::uint32_t buttons = g_pad_input.injected_pad_mask(g_scheduler.now_us());
+            std::uint32_t buttons = g_pad_input.injected_pad_mask(g_kernel_core.scheduler().now_us());
             if (tow2::env_present("PSPRECOMP_TOW2_CTRL_DIAG")) {
                 static std::uint64_t reads = 0u;
                 ++reads;
@@ -1090,7 +759,7 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
                     if (logged++ < 240u) {
                         std::cerr << "[tow2-ctrl] reads=" << reads
                                   << " frame=" << g_present_count
-                                  << " t_us=" << g_scheduler.now_us()
+                                  << " t_us=" << g_kernel_core.scheduler().now_us()
                                   << " buttons=" << psprecomp::hex32(buttons)
                                   << " ra=" << psprecomp::hex32(ctx.gpr[31])
                                   << "\n";
@@ -1100,9 +769,9 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
             for (std::uint32_t index = 0; index < count; ++index) {
                 const std::uint32_t at = buffer + index * 16u;
                 rt.memory().zero(at, 16u);
-                rt.memory().store32(at, static_cast<std::uint32_t>(g_scheduler.now_us()));
+                rt.memory().store32(at, static_cast<std::uint32_t>(g_kernel_core.scheduler().now_us()));
                 rt.memory().store32(at + 4u, buttons);
-                rt.memory().store32(at + 8u, g_pad_input.injected_analog(g_scheduler.now_us()));
+                rt.memory().store32(at + 8u, g_pad_input.injected_analog(g_kernel_core.scheduler().now_us()));
                 rt.memory().store32(at + 12u, 0u);
             }
             ctx.set_gpr(2, count);
@@ -1315,10 +984,7 @@ void register_hle(psprecomp::Runtime &runtime, std::uint32_t user_arena_start) {
             rt.stop("sceKernelExitGame");
         });
 
-    const std::uint64_t interval = Scheduler::timeslice_interval();
-    if (interval != 0u) {
-        psprecomp::set_runtime_starvation_hook(&starvation_preempt, interval);
-    }
+    const std::uint64_t interval = g_kernel_core.install_starvation_hook();
 
     std::cout << "[tow2] scheduler and kernel objects initialized"
               << " (timeslice=" << interval << ")\n";
