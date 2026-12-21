@@ -33,6 +33,7 @@ set(TOW2_HOST_SOURCES
     host/features/tow2_character_creation.cpp
     host/features/tow2_field.cpp
     host/features/tow2_skit.cpp
+    host/tow2_libfont.cpp
     host/tow2_audio_mix.cpp
     host/tow2_mpeg.cpp
     host/tow2_atrac.cpp
